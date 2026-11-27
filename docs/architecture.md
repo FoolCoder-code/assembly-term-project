@@ -1,0 +1,71 @@
+# Architecture
+
+A terminal client talks to a relay through a custom frame protocol. The relay calls llama-swap over HTTP and returns the reply. Both programs are written in x86-64 NASM with raw syscalls.
+
+The decisions behind this design are in [ADR 0001](adr/0001-frame-protocol.md), [ADR 0002](adr/0002-client-and-relay.md) and [ADR 0003](adr/0003-relay-to-llama-swap.md).
+
+## Components
+
+```mermaid
+flowchart LR
+    user([User]) --> client[Client]
+    client -- "frames over TCP, Tailscale" --> relay[Relay]
+    relay -- "HTTP, same machine" --> swap[llama-swap]
+    swap --> model[Model]
+
+    subgraph local [Your machine]
+        user
+        client
+    end
+    subgraph server [Home server]
+        relay
+        swap
+        model
+    end
+```
+
+## One request
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant C as Client
+    participant R as Relay
+    participant L as llama-swap
+
+    U->>C: one line of text
+    C->>R: REQUEST frame
+    R->>R: JSON-escape, build HTTP request
+    R->>L: POST /v1/chat/completions (stream false)
+    L-->>R: HTTP response, then close
+    R->>R: check status, extract and unescape content
+    R-->>C: RESPONSE frame (or ERR frame)
+    C-->>U: print the reply
+```
+
+If anything fails after the relay accepts the connection, the relay sends an ERR frame. The error codes are listed in ADR 0001.
+
+## Trust boundaries
+
+| Hop | Protocol | Protection |
+|---|---|---|
+| User to client | Terminal | Local |
+| Client to relay | Frames over TCP | Tailscale encrypts the link. The relay has no authentication. |
+| Relay to llama-swap | Plain HTTP | Stays on one machine |
+
+Every length field that arrives over the network is checked before it is used. The maximum payload is set in ADR 0001.
+
+## Modules
+
+| Module | Used by | Purpose |
+|---|---|---|
+| tcp | client, relay | Sockets: connect, send all bytes, receive, close |
+| frame | client, relay | Pack and parse headers, read a complete frame |
+| json | relay | Escape text, unescape JSON strings to UTF-8 |
+| http | relay | Build the request, read the response, extract `content` |
+| relay | relay | Accept a connection, run one exchange |
+| client | client | Read a line, send a frame, print the reply |
+
+## Out of scope
+
+History, sessions, streaming, TLS, DNS and concurrency.

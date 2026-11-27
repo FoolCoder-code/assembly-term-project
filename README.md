@@ -1,3 +1,23 @@
 # assembly-term-project
 
-A school term project.
+A school term project: a terminal chat client and a relay, both written in x86-64 NASM with raw Linux syscalls and no libc. The client sends one line to the relay. The relay asks a llama-swap service for a reply and sends it back.
+
+The project handles a single turn only: one line in, one reply out.
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Frame protocol](docs/adr/0001-frame-protocol.md)
+- [Client and relay](docs/adr/0002-client-and-relay.md)
+- [Relay to llama-swap](docs/adr/0003-relay-to-llama-swap.md)
+- [Glossary](GLOSSARY.md)
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `src/` | NASM source: one file per module, plus `client.asm` and `relay.asm` |
+| `tests/` | pytest tests |
+| `docs/` | Architecture notes and decision records |
+| `build/` | Build output (not committed) |
+| `Makefile` | Build entry point |
