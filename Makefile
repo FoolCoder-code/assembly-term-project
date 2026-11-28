@@ -4,7 +4,7 @@ BUILD := build
 
 .PHONY: all test clean
 
-all: $(BUILD)/echo $(BUILD)/libtcp.so
+all: $(BUILD)/echo $(BUILD)/libtcp.so $(BUILD)/libframe.so
 
 $(BUILD):
 	mkdir -p $@
@@ -17,6 +17,10 @@ $(BUILD)/echo: $(BUILD)/echo.o $(BUILD)/tcp.o
 
 # libtcp.so is the ctypes spike: Python loads it and calls the asm functions directly.
 $(BUILD)/libtcp.so: $(BUILD)/tcp.o
+	$(LD) -shared -o $@ $^
+
+# libframe.so: frame 模組給 Python 測試用。之後 frame_read 會呼叫 recv_some，所以一起連 tcp.o。
+$(BUILD)/libframe.so: $(BUILD)/frame.o $(BUILD)/tcp.o
 	$(LD) -shared -o $@ $^
 
 test: all
