@@ -46,7 +46,7 @@ def test_escape_quote_and_backslash(lib):
 
 
 def test_escape_newline_cr_tab(lib):
-    assert escape(lib, b"a\nb\rc\td") == (12, b"a\\nb\\rc\\td")
+    assert escape(lib, b"a\nb\rc\td") == (10, b"a\\nb\\rc\\td")
 
 
 def test_escape_other_control_chars(lib):
@@ -59,7 +59,7 @@ def test_escape_non_ascii_passes_through(lib):
 
 
 def test_escape_buffer_exact_fit(lib):
-    assert escape(lib, b"a\\b", 5) == (5, b"a\\\\b")
+    assert escape(lib, b"a\\b", 4) == (4, b"a\\\\b")
 
 
 def test_escape_buffer_too_small_returns_error(lib):
@@ -69,7 +69,7 @@ def test_escape_buffer_too_small_returns_error(lib):
 
 
 def test_unescape_simple_escapes(lib):
-    assert unescape(lib, b'a\\nb\\tc\\rd\\"e\\\\f') == (13, b'a\nb\tc\rd"e\\f')
+    assert unescape(lib, b'a\\nb\\tc\\rd\\"e\\\\f') == (11, b'a\nb\tc\rd"e\\f')
 
 
 def test_unescape_unicode_ascii(lib):
