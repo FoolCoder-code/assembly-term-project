@@ -4,7 +4,7 @@ BUILD := build
 
 .PHONY: all test clean
 
-all: $(BUILD)/echo $(BUILD)/libtcp.so $(BUILD)/libframe.so
+all: $(BUILD)/echo $(BUILD)/libtcp.so $(BUILD)/libframe.so $(BUILD)/libjson.so
 
 $(BUILD):
 	mkdir -p $@
@@ -28,3 +28,7 @@ test: all
 
 clean:
 	rm -rf $(BUILD)
+
+# libjson.so is the ctypes spike for the JSON module: Python loads and calls it directly.
+$(BUILD)/libjson.so: $(BUILD)/json.o
+	$(LD) -shared -o $@ $^
