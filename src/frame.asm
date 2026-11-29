@@ -5,10 +5,13 @@
 default rel
 
 extern recv_some
+extern send_all
 
 global frame_pack_header:function ;宣告
 global frame_parse_header:function ;宣告
 global frame_read:function 
+global frame_write:function
+
 
 
 ; 保存 callee-saved 暫存器。push 5 個，所以之後 call 別人時 stack 是對齊的
@@ -221,6 +224,64 @@ read_exact:
         ret
 
 
+; frame_write
+;輸入 : rdi : socket num , sil : type , dl : flags , rcx : payload ptr , r8 : length
+;ret 0 if success
+;ret -1 if type 或 flags 不合法（什麼都沒送）
+;ret -2 if length 過大（什麼都沒送）
+;ret -4 if 網路錯誤（send_all 回 < 0）
+frame_write:
+    SAVE_REGS
+    sub rsp , 16 ; 保留給header 8，另外 8 只是對齊用
+    mov rbx , rdi ; socket 號碼
+    mov r12 , rsi ; type
+    mov r13 , rdx ; flags
+    mov r14 , rcx ; payload ptr
+    mov r15 , r8 ; length
+    test r13b , 11110000b ; 只看 flags 那 1 byte，bit 4~7 是保留位，不能是 1
+    jnz .flagerror
+
+    ; 呼叫前參數設定
+    mov rdi , rsp ; header buf 位址（stack 上的 8 bytes）
+    mov rsi , r12 ; type
+    mov rdx , r13 ; flags
+    mov rcx , r15 ; length
+    call frame_pack_header ; 同檔案，直接 call
+    cmp rax , 0 ;
+    jne .out ; -1 或 -2，rax 已經是錯誤碼，直接回傳，什麼都沒送
+
+    ; 送 header
+    mov rdi , rbx ; socket 號碼
+    mov rsi , rsp ; header buf
+    mov rdx , HEADER_SIZE ; 8
+    call send_all wrt ..plt ; 別的檔案，要加 wrt ..plt
+    cmp rax , 0 ;
+    jl .neterror ; -errno 要換成 -4，免得跟 -1、-2 撞
+
+    ; 送 payload（length 0 時 send_all 會直接回 0）
+    mov rdi , rbx ; socket 號碼
+    mov rsi , r14 ; payload ptr
+    mov rdx , r15 ; length
+    call send_all wrt ..plt ;
+    cmp rax , 0 ;
+    jl .neterror
+
+    xor rax , rax ; 成功回 0
+    jmp .out
+
+    .neterror:
+        mov rax , -4 ;
+        jmp .out
+
+    .flagerror:
+        mov rax , -1 ;
+
+    .out:
+        add rsp , 16 ; 先還 stack
+        RESTORE_REGS ; 再 pop
+        ret
+
+
 
 
 
@@ -240,6 +301,7 @@ section .note.GNU-stack noalloc noexec nowrite progbits   ; 照抄，避免 link
 ;> 0	這次實際收到幾個 byte，範圍是 1 到 n，不會超過 n
 ;0	對方關閉了連線
 ;< 0	錯誤（-errno）。例如 -104 是連線被重置，-11 是超時（如果有設定的話）
+
 
 
 ;frame_read 對照表
@@ -264,6 +326,8 @@ section .note.GNU-stack noalloc noexec nowrite progbits   ; 照抄，避免 link
 ;n         rdx      一定要讀滿幾個 byte
 ;回傳 rax  0 成功 / -3 斷線 / -4 網路錯誤
 
+
+
 ;frame_parse_header 對照表
 ;參數      暫存器   意思
 ;buf       rdi      8 bytes header 的位址
@@ -271,3 +335,37 @@ section .note.GNU-stack noalloc noexec nowrite progbits   ; 照抄，避免 link
 ;flags     rdx      指標：flags 寫到這
 ;length    rcx      指標：length 寫到這（4 bytes）
 ;回傳 rax  0 成功 / -1 header 不合法 / -2 太長
+
+
+
+;frame_write 對照表
+;參數      暫存器   意思
+;fd        rdi      socket 號碼
+;type      rsi      frame 的 type（只看 sil，1~3）
+;flags     rdx      frame 的 flags（只看 dl，0~15）
+;payload   rcx      payload 在哪裡（呼叫者準備好的 buffer 位址）
+;length    r8       payload 有幾個 byte（0 ~ 65536）
+;回傳 rax  意思
+;0         成功，header 和 payload 全部送出
+;-1        type 不合法（pack 回的），什麼都沒送
+;-2        length 超過 65536（pack 回的），什麼都沒送
+;-4        網路錯誤（send_all 回 < 0），可能已經送出一部分
+
+
+
+;frame_pack_header 對照表
+;參數      暫存器   意思
+;buf       rdi      指標：8 bytes header 寫到這裡
+;type      rsi      frame 的 type（只看 sil，1~3）
+;flags     rdx      frame 的 flags（只看 dl，目前不檢查）
+;length    rcx      payload 長度（只看 ecx，0 ~ 65536）
+;回傳 rax  0 成功 / -1 type 不合法 / -2 太長（失敗時 buf 沒被動）
+
+
+
+;send_all 對照表（tcp.asm，別的檔案 → extern + wrt ..plt）
+;參數      暫存器   意思
+;fd        rdi      socket 號碼
+;buf       rsi      要送的資料在哪裡
+;n         rdx      要送幾個 byte（0 會直接回 0）
+;回傳 rax  0 全部送完 / < 0 錯誤（-errno）

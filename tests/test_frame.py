@@ -392,3 +392,133 @@ def test_frame_read_peer_closes_during_payload(frame_read, pair):
 def test_frame_read_bad_fd_is_network_error(frame_read):
     rc, *_ = call_frame_read(frame_read, -1)        # recvfrom(-1) → -EBADF
     assert rc == NET_ERROR
+
+
+# --- frame_write：組 header，送 header 再送 payload ---
+
+@pytest.fixture
+def frame_write(lib):
+    # long frame_write(long fd, uint8_t type, uint8_t flags, const void *payload, size_t length)
+    lib.frame_write.argtypes = [ctypes.c_long, ctypes.c_uint8, ctypes.c_uint8,
+                                ctypes.c_char_p, ctypes.c_size_t]
+    lib.frame_write.restype = ctypes.c_long
+    return lib.frame_write
+
+
+def recv_exactly(sock, n):
+    """從 socket 收滿 n bytes（測試這邊也要用迴圈，TCP 一次不一定給完）。"""
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        assert chunk, "peer closed early"
+        data += chunk
+    return data
+
+
+def assert_nothing_sent(sock):
+    """socket 裡一個 byte 都沒有 = 函數什麼都沒送。"""
+    sock.setblocking(False)
+    with pytest.raises(BlockingIOError):
+        sock.recv(16)
+
+
+# 正常情況
+
+def test_frame_write_request(frame_write, pair):
+    ours, peer = pair
+    assert frame_write(ours.fileno(), REQUEST, 0, b"hi", 2) == 0
+    assert recv_exactly(peer, 10) == bytes([1, 1, 0, 0, 0, 0, 0, 2]) + b"hi"
+
+
+@pytest.mark.parametrize("flags", [0x01, 0x02, 0x04, 0x08, 0x0F])
+def test_frame_write_flag_bit_lands_in_byte_2(frame_write, pair, flags):
+    ours, peer = pair
+    assert frame_write(ours.fileno(), RESPONSE, flags, b"x", 1) == 0
+    raw = recv_exactly(peer, 9)
+    assert raw[1] == RESPONSE
+    assert raw[2] == flags
+
+
+@pytest.mark.parametrize("payload", [
+    bytes(range(256)), "你好".encode(), b"\x00\x00", b"a\x00b",
+], ids=["all-bytes", "chinese", "nuls", "nul-inside"])
+def test_frame_write_payload_unchanged(frame_write, pair, payload):
+    ours, peer = pair
+    assert frame_write(ours.fileno(), REQUEST, 0, payload, len(payload)) == 0
+    raw = recv_exactly(peer, 8 + len(payload))
+    assert raw[4:8] == len(payload).to_bytes(4, "big")
+    assert raw[8:] == payload
+
+
+def test_frame_write_sends_only_length_bytes(frame_write, pair):
+    """buffer 比 length 長，也只能送 length 個 byte。"""
+    ours, peer = pair
+    assert frame_write(ours.fileno(), REQUEST, 0, b"abcdef", 3) == 0
+    assert recv_exactly(peer, 11)[8:] == b"abc"
+    assert_nothing_sent(peer)
+
+
+def test_frame_write_then_frame_read_roundtrip(frame_write, frame_read, pair):
+    ours, peer = pair
+    assert frame_write(peer.fileno(), ERR, 0x05, b"\x00\x01oops", 6) == 0
+    rc, t, f, raw = call_frame_read(frame_read, ours.fileno())
+    assert (rc, t, f) == (6, ERR, 0x05)
+    assert raw[:6] == b"\x00\x01oops"
+
+
+# 邊界值
+
+def test_frame_write_empty_payload(frame_write, pair):
+    ours, peer = pair
+    assert frame_write(ours.fileno(), ERR, 0, b"", 0) == 0
+    assert recv_exactly(peer, 8) == bytes([1, 3, 0, 0, 0, 0, 0, 0])
+    assert_nothing_sent(peer)                        # 只有 header，沒有多送
+
+
+def test_frame_write_max_payload(frame_write, pair):
+    ours, peer = pair
+    payload = bytes(range(256)) * (FRAME_MAX // 256)
+    result = []
+    t = threading.Thread(target=lambda: result.append(
+        frame_write(ours.fileno(), REQUEST, 0, payload, FRAME_MAX)), daemon=True)
+    t.start()                                        # 65544 bytes 可能塞滿 socket buffer，要邊送邊收
+    raw = recv_exactly(peer, 8 + FRAME_MAX)
+    t.join(5)
+    assert result == [0]
+    assert raw[4:8] == b"\x00\x01\x00\x00"
+    assert raw[8:] == payload
+
+
+# 被拒絕：要回錯誤，而且一個 byte 都不能送
+
+@pytest.mark.parametrize("length", [FRAME_MAX + 1, 0xFFFFFFFF])
+def test_frame_write_too_large_sends_nothing(frame_write, pair, length):
+    ours, peer = pair
+    assert frame_write(ours.fileno(), REQUEST, 0, b"", length) == TOO_LARGE
+    assert_nothing_sent(peer)
+
+
+@pytest.mark.parametrize("type_", [0, 4, 255])
+def test_frame_write_invalid_type_sends_nothing(frame_write, pair, type_):
+    ours, peer = pair
+    assert frame_write(ours.fileno(), type_, 0, b"hi", 2) == MALFORMED
+    assert_nothing_sent(peer)
+
+
+@pytest.mark.parametrize("flags", [0x10, 0x80, 0xFF])
+def test_frame_write_reserved_flag_bit_sends_nothing(frame_write, pair, flags):
+    ours, peer = pair
+    assert frame_write(ours.fileno(), REQUEST, flags, b"hi", 2) == MALFORMED
+    assert_nothing_sent(peer)
+
+
+# 網路錯誤：一律回 -4，不能把 -errno 原樣傳出來
+
+def test_frame_write_peer_closed_is_network_error(frame_write, pair):
+    ours, peer = pair
+    peer.close()
+    assert frame_write(ours.fileno(), REQUEST, 0, b"hi", 2) == NET_ERROR   # 不是 -32（EPIPE）
+
+
+def test_frame_write_bad_fd_is_network_error(frame_write):
+    assert frame_write(-1, REQUEST, 0, b"hi", 2) == NET_ERROR              # 不是 -9（EBADF）
