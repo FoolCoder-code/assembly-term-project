@@ -224,6 +224,7 @@ http_read_reply:
     add r14, rax
     jmp .loop
 .full:
+    ; shortcut: a reply that exactly fills buf is reported as too large even if EOF follows, probe one more byte to fix
     mov rax, -4
     jmp .out
 .done:
