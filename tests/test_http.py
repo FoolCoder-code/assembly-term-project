@@ -1,0 +1,224 @@
+import ctypes
+import json
+import pathlib
+import socket
+import subprocess
+import threading
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BUILD = ROOT / "build"
+
+ERR_MALFORMED, ERR_TOO_SMALL, ERR_STATUS, ERR_TOO_LARGE = -1, -2, -3, -4
+HOST = b"127.0.0.1:8080"
+MODEL = b"qwen-test"
+
+
+@pytest.fixture(scope="session")
+def lib():
+    subprocess.run(["make", "-C", str(ROOT), "all"], check=True)
+    l = ctypes.CDLL(str(BUILD / "libhttp.so"))
+    vp, sz, lo = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_long
+    # long http_build_request(char *dst, size_t cap, const char *host, size_t host_len, const char *body, size_t body_len)
+    l.http_build_request.argtypes = [vp, sz, vp, sz, vp, sz]
+    l.http_build_request.restype = lo
+    # long http_build_chat_body(char *dst, size_t cap, const char *model, size_t model_len, const char *text, size_t text_len)
+    l.http_build_chat_body.argtypes = [vp, sz, vp, sz, vp, sz]
+    l.http_build_chat_body.restype = lo
+    # long http_read_reply(long fd, char *buf, size_t cap)
+    l.http_read_reply.argtypes = [lo, vp, sz]
+    l.http_read_reply.restype = lo
+    # long http_extract_content(const char *src, size_t len, char *dst, size_t cap)
+    l.http_extract_content.argtypes = [vp, sz, vp, sz]
+    l.http_extract_content.restype = lo
+    l.tcp_connect.argtypes = [ctypes.c_uint32, ctypes.c_uint16]
+    l.tcp_connect.restype = lo
+    l.send_all.argtypes = [lo, vp, sz]
+    l.send_all.restype = lo
+    l.tcp_close.argtypes = [lo]
+    l.tcp_close.restype = lo
+    return l
+
+
+def call_buf(fn, cap, *args):
+    """Call fn(dst, cap, *args) where args are (bytes) pairs passed as (ptr, len)."""
+    buf = ctypes.create_string_buffer(cap)
+    rc = fn(ctypes.addressof(buf), cap, *args)
+    return rc, buf.raw[:rc] if rc >= 0 else b""
+
+
+def build_body(lib, text, cap=4096):
+    return call_buf(lib.http_build_chat_body, cap, MODEL, len(MODEL), text, len(text))
+
+
+def build_request(lib, body, cap=4096):
+    return call_buf(lib.http_build_request, cap, HOST, len(HOST), body, len(body))
+
+
+def extract(lib, reply, cap=4096):
+    buf = ctypes.create_string_buffer(cap)
+    rc = lib.http_extract_content(reply, len(reply), ctypes.addressof(buf), cap)
+    return rc, buf.raw[:rc] if rc >= 0 else b""
+
+
+def reply_200(content_json_fragment: bytes) -> bytes:
+    body = b'{"choices":[{"message":{"role":"assistant","content":"' + content_json_fragment + b'"}}]}'
+    return b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + body
+
+
+# --- build request ---
+
+def test_request_has_required_headers_and_path(lib):
+    body = b'{"x":1}'
+    rc, req = build_request(lib, body)
+    assert rc == len(req)
+    head, _, rest = req.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    assert lines[0] == b"POST /v1/chat/completions HTTP/1.0"
+    assert b"Host: 127.0.0.1:8080" in lines
+    assert b"Content-Type: application/json" in lines
+    assert b"Content-Length: 7" in lines
+    assert b"Connection: close" in lines
+    assert rest == body
+
+
+def test_request_content_length_counts_utf8_bytes(lib):
+    body = json.dumps({"c": "你好"}, ensure_ascii=False).encode("utf-8")
+    rc, req = build_request(lib, body)
+    head = req.partition(b"\r\n\r\n")[0]
+    assert f"Content-Length: {len(body)}".encode() in head
+    assert req.endswith(body)
+
+
+def test_request_too_small_returns_error(lib):
+    rc, _ = build_request(lib, b"{}", cap=20)
+    assert rc == ERR_TOO_SMALL
+
+
+# --- build chat body ---
+
+def test_chat_body_is_valid_json_with_escaped_text(lib):
+    text = 'say "hi"\nnow \\ 你好'.encode("utf-8")
+    rc, body = build_body(lib, text)
+    assert rc == len(body)
+    parsed = json.loads(body)
+    assert parsed["model"] == MODEL.decode()
+    assert parsed["stream"] is False
+    assert parsed["messages"] == [{"role": "user", "content": text.decode("utf-8")}]
+
+
+def test_chat_body_too_small_returns_error(lib):
+    rc, _ = build_body(lib, b"hello world", cap=30)
+    assert rc == ERR_TOO_SMALL
+
+
+# --- read reply ---
+
+def serve_once(payload: bytes):
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(1)
+
+    def run():
+        c, _ = s.accept()
+        c.sendall(payload)
+        c.close()
+        s.close()
+
+    threading.Thread(target=run, daemon=True).start()
+    return s.getsockname()[1]
+
+
+def test_read_reply_reads_until_close(lib):
+    payload = reply_200(b"ok")
+    port = serve_once(payload)
+    fd = lib.tcp_connect(0x7F000001, port)
+    buf = ctypes.create_string_buffer(4096)
+    n = lib.http_read_reply(fd, ctypes.addressof(buf), 4096)
+    lib.tcp_close(fd)
+    assert n == len(payload)
+    assert buf.raw[:n] == payload
+
+
+def test_read_reply_too_large_returns_error(lib):
+    payload = b"x" * 200
+    port = serve_once(payload)
+    fd = lib.tcp_connect(0x7F000001, port)
+    buf = ctypes.create_string_buffer(64)
+    n = lib.http_read_reply(fd, ctypes.addressof(buf), 64)
+    lib.tcp_close(fd)
+    assert n == ERR_TOO_LARGE
+
+
+# --- extract content ---
+
+def test_extract_content_unescapes_reply(lib):
+    rc, text = extract(lib, reply_200(b"Hello \\u4e2d\\u6587 \\n"))
+    assert rc == len(text)
+    assert text == "Hello 中文 \n".encode("utf-8")
+
+
+def test_extract_content_with_surrogate_pair(lib):
+    rc, text = extract(lib, reply_200(b"\\uD83D\\uDE00"))
+    assert text == "😀".encode("utf-8")
+
+
+def test_extract_content_handles_escaped_quote_inside_content(lib):
+    rc, text = extract(lib, reply_200(b'a \\"quoted\\" b'))
+    assert text == b'a "quoted" b'
+
+
+def test_extract_non_200_status_is_error(lib):
+    reply = b'HTTP/1.0 500 Internal Server Error\r\n\r\n{"error":"x"}'
+    assert extract(lib, reply)[0] == ERR_STATUS
+
+
+def test_extract_missing_content_is_malformed(lib):
+    reply = b'HTTP/1.0 200 OK\r\n\r\n{"choices":[]}'
+    assert extract(lib, reply)[0] == ERR_MALFORMED
+
+
+def test_extract_garbage_status_line_is_malformed(lib):
+    assert extract(lib, b"nope")[0] == ERR_MALFORMED
+
+
+def test_extract_too_small_returns_error(lib):
+    rc, _ = extract(lib, reply_200(b"abcdefgh"), cap=3)
+    assert rc == ERR_TOO_SMALL
+
+
+# --- end to end, against a fake server that replays a reply ---
+
+def test_full_exchange_with_fake_server(lib):
+    reply = reply_200(b"pong \\u4e2d")
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(1)
+    received = bytearray()
+
+    def run():
+        c, _ = s.accept()
+        while chunk := c.recv(4096):
+            received.extend(chunk)
+            if b"\r\n\r\n" in received and len(received) >= received.index(b"\r\n\r\n") + 4 + int(
+                    received.split(b"Content-Length: ")[1].split(b"\r\n")[0]):
+                break
+        c.sendall(reply)
+        c.close()
+        s.close()
+
+    threading.Thread(target=run, daemon=True).start()
+
+    _, body = build_body(lib, "ping 中".encode("utf-8"))
+    _, req = build_request(lib, body)
+    fd = lib.tcp_connect(0x7F000001, s.getsockname()[1])
+    assert lib.send_all(fd, req, len(req)) == 0
+    buf = ctypes.create_string_buffer(4096)
+    n = lib.http_read_reply(fd, ctypes.addressof(buf), 4096)
+    lib.tcp_close(fd)
+    assert n > 0
+    rc, text = extract(lib, buf.raw[:n])
+    assert text == "pong 中".encode("utf-8")
+    assert bytes(received).startswith(b"POST /v1/chat/completions HTTP/1.0\r\n")
+    assert json.loads(bytes(received).partition(b"\r\n\r\n")[2])["messages"][0]["content"] == "ping 中"

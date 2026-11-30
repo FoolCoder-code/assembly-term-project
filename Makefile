@@ -4,7 +4,7 @@ BUILD := build
 
 .PHONY: all test clean
 
-all: $(BUILD)/echo $(BUILD)/libtcp.so $(BUILD)/libframe.so $(BUILD)/libjson.so
+all: $(BUILD)/echo $(BUILD)/libtcp.so $(BUILD)/libframe.so $(BUILD)/libjson.so $(BUILD)/libhttp.so
 
 $(BUILD):
 	mkdir -p $@
@@ -31,4 +31,8 @@ clean:
 
 # libjson.so is the ctypes spike for the JSON module: Python loads and calls it directly.
 $(BUILD)/libjson.so: $(BUILD)/json.o
+	$(LD) -shared -o $@ $^
+
+# libhttp.so: http 模組，會呼叫 json_escape/json_unescape 與 recv_some，所以一起連 json.o 與 tcp.o。
+$(BUILD)/libhttp.so: $(BUILD)/http.o $(BUILD)/json.o $(BUILD)/tcp.o
 	$(LD) -shared -o $@ $^
