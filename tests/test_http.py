@@ -151,7 +151,44 @@ def test_read_reply_too_large_returns_error(lib):
     assert n == ERR_TOO_LARGE
 
 
+def test_read_reply_exactly_filling_buffer_is_ok(lib):
+    payload = b"y" * 64
+    port = serve_once(payload)
+    fd = lib.tcp_connect(0x7F000001, port)
+    buf = ctypes.create_string_buffer(64)
+    n = lib.http_read_reply(fd, ctypes.addressof(buf), 64)
+    lib.tcp_close(fd)
+    assert n == 64
+    assert buf.raw == payload
+
+
+def test_read_reply_one_byte_over_buffer_is_too_large(lib):
+    port = serve_once(b"z" * 65)
+    fd = lib.tcp_connect(0x7F000001, port)
+    buf = ctypes.create_string_buffer(64)
+    n = lib.http_read_reply(fd, ctypes.addressof(buf), 64)
+    lib.tcp_close(fd)
+    assert n == ERR_TOO_LARGE
+
+
 # --- extract content ---
+
+
+def test_extract_content_from_llama_cpp_shaped_reply(lib):
+    # Representative llama.cpp server shape (HTTP/1.1, reasoning_content, usage); not a captured reply.
+    body = json.dumps({
+        "choices": [{"finish_reason": "stop", "index": 0, "message": {
+            "role": "assistant",
+            "reasoning_content": 'think "content": here',
+            "content": "答案 is 42",
+        }}],
+        "created": 1764000000, "model": "qwen-test", "object": "chat.completion",
+        "usage": {"completion_tokens": 5, "prompt_tokens": 9, "total_tokens": 14},
+    }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    reply = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
+             b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+    rc, text = extract(lib, reply)
+    assert text == "答案 is 42".encode("utf-8")
 
 def test_extract_content_unescapes_reply(lib):
     rc, text = extract(lib, reply_200(b"Hello \\u4e2d\\u6587 \\n"))
