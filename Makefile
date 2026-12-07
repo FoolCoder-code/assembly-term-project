@@ -4,7 +4,7 @@ BUILD := build
 
 .PHONY: all test clean
 
-all: $(BUILD)/echo $(BUILD)/libtcp.so $(BUILD)/libframe.so $(BUILD)/libjson.so $(BUILD)/libhttp.so
+all: $(BUILD)/echo $(BUILD)/libtcp.so $(BUILD)/libframe.so $(BUILD)/libjson.so $(BUILD)/libhttp.so $(BUILD)/libflags.so $(BUILD)/flags
 
 $(BUILD):
 	mkdir -p $@
@@ -22,6 +22,15 @@ $(BUILD)/libtcp.so: $(BUILD)/tcp.o
 # libframe.so: frame 模組給 Python 測試用。之後 frame_read 會呼叫 recv_some，所以一起連 tcp.o。
 $(BUILD)/libframe.so: $(BUILD)/frame.o $(BUILD)/tcp.o
 	$(LD) -shared -o $@ $^
+
+# libflags.so: 讓 Python 測 flags.asm 裡的小工具（parse_uint 等）。
+# 一起連 frame.o、tcp.o，之後 _start 用到的 extern 才找得到。
+$(BUILD)/libflags.so: $(BUILD)/flags.o $(BUILD)/frame.o $(BUILD)/tcp.o
+	$(LD) -shared -o $@ $^
+
+# flags CLI：送一個指定 type / flags 的 frame，印出收到的回覆。用法見 docs/flags-demo.md
+$(BUILD)/flags: $(BUILD)/flags.o $(BUILD)/frame.o $(BUILD)/tcp.o
+	$(LD) -o $@ $^
 
 test: all
 	.venv/bin/python -m pytest -q tests
