@@ -270,7 +270,7 @@ def test_client_that_disconnects_mid_reply(relay):
     assert p.poll() is None
 
 
-# relay-fast is the relay assembled with every timeout set to 1 second.
+# relay-fast has 1-second timeouts and a 2-second total deadline.
 
 def test_silent_client_is_dropped_and_the_next_one_is_served(relay):
     port, _, _ = relay(http_reply("ok"), binary="relay-fast")
@@ -309,6 +309,28 @@ def test_upstream_connect_timeout_is_err_3(relay):
         filler.connect(s.getsockname())
         port, _, _ = relay(upstream_port=s.getsockname()[1], binary="relay-fast")
         assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 3
+
+
+@pytest.mark.parametrize("raw", [
+    frame(REQUEST, b"x" * 40),          # a valid request, one byte at a time
+    b"\x09" + bytes(7) + b"x" * 40,     # rejected header, then the drain
+])
+def test_trickling_client_is_cut_at_the_total_deadline(relay, raw):
+    port, _, _ = relay(http_reply("ok"), binary="relay-fast")
+
+    def trickle(c):  # one byte every 0.3 s, never gives up by itself
+        for byte in raw:
+            try:
+                c.send(bytes([byte]))
+            except OSError:
+                return
+            time.sleep(0.3)
+
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as slow:
+        threading.Thread(target=trickle, args=(slow,), daemon=True).start()
+        start = time.monotonic()
+        assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"ok")  # waits its turn
+        assert time.monotonic() - start < 4
 
 
 @pytest.mark.parametrize("args", [
