@@ -513,3 +513,38 @@ def test_longest_line_empties_the_history(relay_factory):
     assert payloads[1] == one_turn(line)
     assert payloads[2] == one_turn(b"c")           # 那一輪本身也放不下了
     assert err == DROPPED * 2
+
+
+# --- /clear 指令 ---
+
+CLEARED = b"history cleared\n"
+
+
+def test_clear_empties_the_history(relay_factory):
+    relay = relay_factory(reply_frame(b"r1"), reply_frame(b"r2"), reply_frame(b"r3"))
+    r = run_client(relay.addr, stdin=b"one\n/clear\ntwo\nthree\n")
+    relay.thread.join(5)
+    assert (r.returncode, r.stdout, r.stderr) == (EXIT_OK, b"r1\nr2\nr3\n", CLEARED)
+    assert relay.payloads == [                     # /clear 本身不送出
+        one_turn(b"one"),
+        one_turn(b"two"),
+        history((1, b"two"), (2, b"r2"), (1, b"three")),
+    ]
+
+
+def test_clear_alone_does_not_connect(relay_factory):
+    relay = relay_factory()
+    r = run_client(relay.addr, stdin=b"/clear")
+    assert (r.returncode, r.stdout, r.stderr) == (EXIT_OK, b"", CLEARED)
+    relay.close()
+    assert not relay.connected
+
+
+@pytest.mark.parametrize("line", [b"/", b"/clea", b"/clearx", b"/clear ", b"/clear all",
+                                  b" /clear", b"/CLEAR", b"/help"])
+def test_other_slash_lines_are_sent_as_text(relay_factory, line):
+    relay = relay_factory(reply_frame(b"ok"))
+    r = run_client(relay.addr, stdin=line + b"\n")
+    relay.thread.join(5)
+    assert (r.returncode, r.stderr) == (EXIT_OK, b"")
+    assert relay.payload == one_turn(line)
