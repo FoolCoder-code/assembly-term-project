@@ -8,6 +8,8 @@
 ; long tcp_connect_timeout(uint32_t ip, uint16_t port, long secs)  ; -EINPROGRESS on expiry
 ; long tcp_set_timeouts(long fd, long recv_secs, long send_secs)   ; 0 secs = wait forever
 ;   An expired recv or send returns -EAGAIN; a closed peer returns 0 from recv.
+; long tcp_set_deadline(long fd, long secs)        ; 0 secs = no deadline; one fd at a time
+;   Once it passes, recv_some on that fd returns -ETIMEDOUT, even with data.
 default rel
 
 global tcp_connect:function
@@ -18,6 +20,11 @@ global tcp_listen:function
 global tcp_accept:function
 global tcp_connect_timeout:function
 global tcp_set_timeouts:function
+global tcp_set_deadline:function
+
+section .bss
+deadline_fd: resq 1
+deadline:    resq 2             ; CLOCK_MONOTONIC { sec, nsec }; sec 0 = none
 
 section .text
 
@@ -145,6 +152,51 @@ recv_some:
     syscall
     cmp rax, -4                 ; -EINTR：重試
     je .again
+    test rax, rax
+    jle .ret
+    cmp qword [deadline], 0
+    je .ret
+    cmp rdi, [deadline_fd]
+    jne .ret
+
+    push rax
+    sub rsp, 16                 ; now { sec, nsec }
+    mov eax, 228                ; clock_gettime(CLOCK_MONOTONIC, rsp)
+    mov edi, 1
+    mov rsi, rsp
+    syscall
+    mov rax, [rsp]
+    mov rcx, [rsp + 8]
+    add rsp, 16
+    cmp rax, [deadline]
+    jl .in_time
+    jg .expired
+    cmp rcx, [deadline + 8]
+    jl .in_time
+.expired:
+    pop rax
+    mov rax, -110               ; -ETIMEDOUT
+.ret:
+    ret
+.in_time:
+    pop rax
+    ret
+
+; long tcp_set_deadline(long fd, long secs)
+tcp_set_deadline:
+    mov [deadline_fd], rdi
+    mov qword [deadline], 0
+    test rsi, rsi
+    jz .done
+    push rsi
+    mov eax, 228                ; clock_gettime(CLOCK_MONOTONIC, deadline)
+    mov edi, 1
+    lea rsi, [deadline]
+    syscall
+    pop rsi
+    add [deadline], rsi
+.done:
+    xor eax, eax
     ret
 
 ; long tcp_close(long fd)
