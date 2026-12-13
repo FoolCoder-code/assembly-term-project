@@ -35,6 +35,10 @@ def lib():
     # long http_format_usage(const char *src, size_t len, char *dst, size_t cap)
     l.http_format_usage.argtypes = [vp, sz, vp, sz]
     l.http_format_usage.restype = lo
+    # long http_build_history_body(char *dst, size_t cap, const char *model, size_t model_len,
+    #                              const uint8_t *history, size_t history_len)
+    l.http_build_history_body.argtypes = [vp, sz, vp, sz, vp, sz]
+    l.http_build_history_body.restype = lo
     l.tcp_connect.argtypes = [ctypes.c_uint32, ctypes.c_uint16]
     l.tcp_connect.restype = lo
     l.send_all.argtypes = [lo, vp, sz]
@@ -312,3 +316,57 @@ def test_usage_line_that_does_not_fit_is_dropped(lib):
     assert usage_line(lib, CAPTURED.read_bytes(), cap=len(full)) == full
     for cap in (0, 1, len(full) - 1):
         assert usage_line(lib, CAPTURED.read_bytes(), cap=cap) == b""
+
+
+# --- chat body from a history ---
+
+def history(*turns):
+    """An ADR 0005 payload from (role, text) pairs; role 1 is user, 2 is assistant."""
+    return b"\x00" + b"".join(bytes([role]) + len(text).to_bytes(4, "big") + text
+                              for role, text in turns)
+
+
+def build_history_body(lib, payload, cap=4096, model=MODEL):
+    buf = ctypes.create_string_buffer(cap + 1)
+    n = lib.http_build_history_body(ctypes.addressof(buf), cap, model, len(model), payload, len(payload))
+    assert n <= cap and buf.raw[cap] == 0  # nothing written past cap
+    return n, buf.raw[:max(n, 0)]
+
+
+def test_history_body_has_every_turn_with_its_role(lib):
+    said = [(1, '我叫 "小明" \\ ok'), (2, "你好\n小明\t\x01"), (1, "我叫什麼？")]
+    rc, body = build_history_body(lib, history(*[(r, t.encode()) for r, t in said]))
+    assert rc == len(body)
+    assert json.loads(body) == {
+        "model": MODEL.decode(), "stream": False,
+        "messages": [{"role": {1: "user", 2: "assistant"}[r], "content": t} for r, t in said]}
+
+
+def test_history_body_with_no_turns_or_empty_text(lib):
+    assert json.loads(build_history_body(lib, history())[1])["messages"] == []
+    assert json.loads(build_history_body(lib, history((1, b"")))[1])["messages"] == \
+        [{"role": "user", "content": ""}]
+
+
+def test_history_body_escapes_the_model_name(lib):
+    body = build_history_body(lib, history((1, b"x")), model=b'a"b')[1]
+    assert json.loads(body)["model"] == 'a"b'
+
+
+def test_history_body_too_small_at_every_size(lib):
+    payload = history((1, b'say "hi"'), (2, b"ok"), (1, b"again"))
+    full = build_history_body(lib, payload)[1]
+    assert build_history_body(lib, payload, cap=len(full)) == (len(full), full)
+    for cap in range(len(full)):
+        assert build_history_body(lib, payload, cap=cap)[0] == ERR_TOO_SMALL
+
+
+@pytest.mark.parametrize("payload", [b"", b"hi", history((1, b"a")) + b"junk", history((3, b"a"))])
+def test_history_body_rejects_a_malformed_payload(lib, payload):
+    assert build_history_body(lib, payload)[0] == ERR_MALFORMED
+
+
+def test_largest_history_of_empty_turns_grows_under_seven_times(lib):
+    count = (65536 - 1) // 5  # the most records one frame can carry
+    rc, body = build_history_body(lib, history(*[(2, b"")] * count), cap=7 * 65536)
+    assert rc == len(body) and len(json.loads(body)["messages"]) == count
