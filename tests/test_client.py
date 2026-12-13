@@ -1,5 +1,6 @@
 import ctypes
 import pathlib
+import select
 import socket
 import struct
 import subprocess
@@ -160,7 +161,14 @@ class FakeRelay:
                     self.payload = recv_exactly(c, n)
                     self.payloads.append(self.payload)
                 time.sleep(self.delay)
-                if reply is not None:
+                if isinstance(reply, list):    # 分段送；Event = 等測試放行
+                    for part in reply:
+                        if isinstance(part, threading.Event):
+                            part.wait(5)
+                        else:
+                            c.sendall(part)
+                            time.sleep(0.02)
+                elif reply is not None:
                     c.sendall(reply)
 
     def close(self):
@@ -781,3 +789,71 @@ def test_spinner_is_erased_before_an_error(relay_factory, reply):
 def test_no_spinner_when_output_is_a_pipe(relay_factory):
     relay = slow(relay_factory, reply_frame(b"ok"))
     assert run_client(relay.addr, stdin=b"q\n").stdout == b"ok\n"
+
+
+# --- 串流回覆（ADR 0010）：MORE 的 frame 一段一段來 ---
+
+MORE, FIN = 0x02, 0x04
+LAST_USAGE = b"\n[tokens: prompt 1, completion 2, total 3]"
+
+
+def piece(text):
+    return make_frame(RESPONSE, MORE, text)
+
+
+def last(text=b""):
+    return make_frame(RESPONSE, FIN, text)
+
+
+@pytest.mark.parametrize("parts,printed,stored", [
+    ([piece(b"he"), piece(b"llo"), last(LAST_USAGE)], b"hello" + LAST_USAGE, b"hello"),
+    ([piece(b"hi"), last()], b"hi", b"hi"),
+    ([piece(b"a\n"), piece(b"b"), last()], b"a\nb", b"a\nb"),
+    ([last(LAST_USAGE)], LAST_USAGE[1:], b""),
+], ids=["usage", "no-usage", "newlines", "usage-only"])
+def test_pieces_are_joined(relay_factory, parts, printed, stored):
+    relay = relay_factory(parts, reply_frame(b"ok"))
+    r = run_client(relay.addr, stdin=b"q\nnext\n")
+    relay.thread.join(5)
+    assert (r.returncode, r.stdout, r.stderr) == (EXIT_OK, printed + b"\nok\n", b"")
+    assert relay.payloads[1] == history((1, b"q"), (2, stored), (1, b"next"))
+
+
+def test_a_piece_is_printed_before_the_reply_ends(relay_factory):
+    release = threading.Event()
+    relay = relay_factory([piece(b"first"), release, last()])
+    p = subprocess.Popen([str(CLIENT_BIN), relay.addr], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE)
+    p.stdin.write(b"q\n")
+    p.stdin.close()
+    assert select.select([p.stdout], [], [], 3)[0], "nothing printed yet"
+    assert p.stdout.read1(100) == b"first"
+    release.set()
+    assert p.stdout.read() == b"\n" and p.wait(5) == EXIT_OK
+
+
+@pytest.mark.parametrize("cut", [1, 2])
+def test_a_character_split_between_two_pieces_survives_a_terminal(relay_factory, cut):
+    text = "目的".encode()                  # 的 = E7 9A 84，後兩個 byte 落在 0x80..0x9F
+    relay = relay_factory([piece(text[:3 + cut]), piece(text[3 + cut:]), last()])
+    rc, screen, _, _ = run_tty([CLIENT_BIN, relay.addr], b"q\n", env={"NO_COLOR": "1"})
+    assert rc == EXIT_OK and screen.endswith(text + b"\n")
+
+
+@pytest.mark.parametrize("end,message", [
+    (make_err(4, b"bad upstream reply"), b"relay error 4: bad upstream reply\n"),
+    (b"", b"network error\n"),
+    (make_frame(REQUEST, 0, b"x"), b"bad reply from relay\n"),
+], ids=["err-frame", "closed", "wrong-type"])
+def test_a_failure_after_some_pieces_ends_the_line(relay_factory, end, message):
+    relay = relay_factory([piece(b"part"), end], reply_frame(b"ok"))
+    r = run_client(relay.addr, stdin=b"one\ntwo\n")
+    relay.thread.join(5)
+    assert (r.returncode, r.stdout, r.stderr) == (EXIT_OK, b"part\nok\n", message)
+    assert relay.payloads[1] == one_turn(b"two")
+
+
+def test_pieces_over_the_frame_limit_are_a_bad_reply(relay_factory):
+    relay = relay_factory([piece(b"x" * FRAME_MAX), piece(b"y"), last()])
+    r = run_client(relay.addr, stdin=b"q\n")
+    assert (r.stdout, r.stderr) == (b"x" * FRAME_MAX + b"\n", b"bad reply from relay\n")
