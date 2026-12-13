@@ -7,7 +7,7 @@ import threading
 
 import pytest
 
-from ptyrun import run_tty
+from ptyrun import Session, run_tty
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
@@ -543,7 +543,7 @@ def test_clear_alone_does_not_connect(relay_factory):
 
 
 @pytest.mark.parametrize("line", [b"/", b"/clea", b"/clearx", b"/clear ", b"/clear all",
-                                  b" /clear", b"/CLEAR", b"/help"])
+                                  b" /clear", b"/CLEAR", b"/h", b"/byee", b"/??"])
 def test_other_slash_lines_are_sent_as_text(relay_factory, line):
     relay = relay_factory(reply_frame(b"ok"))
     r = run_client(relay.addr, stdin=line + b"\n")
@@ -618,3 +618,73 @@ def test_error_message_on_a_terminal_has_no_controls(relay_factory):
     rc, screen, out, _ = run_tty([CLIENT_BIN, relay.addr], b"q\n", tty=("stderr",))
     assert (rc, out) == (EXIT_OK, b"")
     assert b"relay error 4: [31mred" in screen and b"\x07" not in screen
+
+
+# --- 互動模式：橫幅、提示符號、指令（ADR 0008）---
+
+PROMPT = b">>> "
+
+
+@pytest.fixture
+def session():
+    open_sessions = []
+
+    def start(*args, **kwargs):
+        open_sessions.append(Session([CLIENT_BIN, *args], **kwargs))
+        return open_sessions[-1]
+
+    yield start
+    for s in open_sessions:
+        s.close()
+
+
+@pytest.mark.parametrize("quit_key", [b"/bye\n", b"\x04"], ids=["bye", "ctrl-d"])
+def test_banner_prompt_and_exit(relay_factory, session, quit_key):
+    relay = relay_factory(reply_frame(b"ok"))
+    s = session(relay.addr)
+    s.expect(b"Relay at " + relay.addr.encode() + b"\nSend a message (/? for help)\n\n" + PROMPT)
+    s.send(b"hi\n")
+    s.expect(b"ok\n\n" + PROMPT)
+    s.send(quit_key)
+    rc, screen, _, err = s.finish()
+    assert (rc, err) == (EXIT_OK, b"")
+    assert screen.endswith(b"\n")                  # shell 的提示符號從新的一行開始
+    assert relay.payloads == [one_turn(b"hi")]
+
+
+@pytest.mark.parametrize("command", [b"/?", b"/help"])
+def test_help_lists_the_commands_and_sends_nothing(relay_factory, session, command):
+    relay = relay_factory()
+    s = session(relay.addr)
+    s.expect(PROMPT)
+    s.send(command + b"\n")
+    for name in (b"/clear", b"/bye", b"/help"):
+        s.expect(name)
+    s.expect(PROMPT)
+    s.send(b"/bye\n")
+    assert s.finish()[0] == EXIT_OK
+    relay.close()
+    assert not relay.connected
+
+
+def test_piped_input_has_no_banner_or_prompt(relay_factory):
+    relay = relay_factory(reply_frame(b"ok"))
+    rc, screen, _, err = run_tty([CLIENT_BIN, relay.addr], b"hi\n")
+    assert (rc, screen, err) == (EXIT_OK, b"ok\n", b"")
+
+
+def test_piped_output_has_no_banner_or_prompt(relay_factory, session):
+    relay = relay_factory(reply_frame(b"ok"))
+    s = session(relay.addr, tty=("stdin",))
+    s.send(b"hi\n\x04")
+    rc, _, out, err = s.finish()
+    assert (rc, out, err) == (EXIT_OK, b"ok\n", b"")
+
+
+def test_help_and_bye_work_with_piped_input(relay_factory):
+    relay = relay_factory()
+    r = run_client(relay.addr, stdin=b"/help\n/bye\nnever sent\n")
+    assert (r.returncode, r.stderr) == (EXIT_OK, b"")
+    assert r.stdout.startswith(b"Commands:\n") and b"/bye" in r.stdout
+    relay.close()
+    assert not relay.connected
