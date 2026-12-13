@@ -10,11 +10,14 @@
 ;                   uint8_t *role, const char **text, size_t *text_len)
 ;   Start with offset 0. Returns the next offset and writes the turn, 0 at the end,
 ;   or -1 if the payload is malformed. Safe on untrusted input. System V ABI.
+; long history_drop_first(uint8_t *buf, size_t len)                  -> new length
+;   Removes the oldest turn. -1 if there is none; the buffer is then unchanged.
 default rel
 
 global history_init:function
 global history_append:function
 global history_next:function
+global history_drop_first:function
 
 ROLE_USER      equ 1
 ROLE_ASSISTANT equ 2
@@ -100,6 +103,35 @@ history_next:
     ret
 .bad:
     mov rax, -1
+    ret
+
+history_drop_first:
+    push rbx
+    push r12
+    sub rsp, 40                  ; [rsp] text, [rsp+8] length, [rsp+16] role; aligns too
+    mov rbx, rdi
+    mov r12, rsi
+    xor edx, edx
+    lea rcx, [rsp + 16]
+    mov r8, rsp
+    lea r9, [rsp + 8]
+    call history_next            ; rax = where the second record starts
+    test rax, rax
+    jle .none
+    mov rcx, r12
+    sub rcx, rax                 ; bytes after the first record
+    lea rsi, [rbx + rax]
+    lea rdi, [rbx + 1]           ; dst < src, so a forward copy is safe
+    lea rdx, [rcx + 1]
+    rep movsb
+    mov rax, rdx
+    jmp .out
+.none:
+    mov rax, -1
+.out:
+    add rsp, 40
+    pop r12
+    pop rbx
     ret
 
 section .note.GNU-stack noalloc noexec nowrite progbits
