@@ -21,7 +21,8 @@ def lib():
     l.history_append.argtypes = [vp, sz, sz, lo, ctypes.c_char_p, sz]
     l.history_next.argtypes = [vp, sz, sz, ctypes.POINTER(ctypes.c_uint8),
                                ctypes.POINTER(vp), ctypes.POINTER(sz)]
-    for fn in (l.history_init, l.history_append, l.history_next):
+    l.history_drop_first.argtypes = [vp, sz]
+    for fn in (l.history_init, l.history_append, l.history_next, l.history_drop_first):
         fn.restype = lo
     return l
 
@@ -120,3 +121,27 @@ def test_append_rejects_an_unknown_role(lib, role):
 ])
 def test_malformed_payload(lib, payload):
     assert turns(lib, payload)[0] == MALFORMED
+
+
+def drop_first(lib, h):
+    rc = lib.history_drop_first(h.buf, h.len)
+    if rc >= 0:
+        h.len = rc
+    return rc
+
+
+def test_drop_first_keeps_the_later_turns(lib):
+    h = History(lib)
+    for role, text in [(USER, b"a" * 100), (ASSISTANT, b"bb"), (USER, b"ccc")]:
+        h.append(role, text)
+    assert drop_first(lib, h) == 1 + 7 + 8
+    assert h.bytes() == b"\x00" + record(ASSISTANT, b"bb") + record(USER, b"ccc")
+
+
+def test_drop_first_until_empty(lib):
+    h = History(lib)
+    h.append(USER, b"hi")
+    assert drop_first(lib, h) == 1
+    assert h.bytes() == b"\x00"
+    assert drop_first(lib, h) == MALFORMED
+    assert h.bytes() == b"\x00"
