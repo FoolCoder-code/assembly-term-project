@@ -2,6 +2,7 @@ import ctypes
 import json
 import os
 import pathlib
+import re
 import resource
 import signal
 import socket
@@ -121,14 +122,15 @@ def relay():
     procs, fakes = [], []
 
     def start(reply=None, upstream_port=None, model="test-model", gate=None, binary="relay",
-              delay=0, preexec_fn=None):
+              delay=0, preexec_fn=None, log=None):
         if reply is not None:
             fakes.append(FakeLlama(reply, gate, delay))
             upstream_port = fakes[-1].port
         port = free_port()
         p = subprocess.Popen([str(BUILD / binary), f"127.0.0.1:{port}",
                               f"127.0.0.1:{upstream_port}", model],
-                             start_new_session=True, preexec_fn=preexec_fn)
+                             start_new_session=True, preexec_fn=preexec_fn,
+                             stderr=log.open("wb") if log else None)
         procs.append(p)
         deadline = time.time() + 5
         while True:
@@ -592,3 +594,58 @@ def test_clients_that_connect_together_share_the_wait(relay):
         took = time.time() - started
     assert results == [(RESPONSE, b"ok")] * 5
     assert took < 2.5, took  # one reply time, not five
+
+
+# --- the log on stderr (ADR 0008) ---
+
+def logged(log, pattern):
+    """Wait for a log line that matches the whole pattern; return the match."""
+    deadline = time.time() + 5
+    while True:
+        for line in log.read_text().splitlines():
+            if m := re.fullmatch(pattern, line):
+                return m
+        assert time.time() < deadline, log.read_text()
+        time.sleep(0.02)
+
+
+def test_startup_line_names_the_addresses_and_the_model(relay, tmp_path):
+    log = tmp_path / "log"
+    port, llama, _ = relay(http_reply("ok"), model="my-model", log=log)
+    logged(log, f"relay: listening on 127.0.0.1:{port}, upstream 127.0.0.1:{llama.port}, model my-model")
+
+
+def test_a_request_logs_one_line_without_its_text(relay, tmp_path):
+    log = tmp_path / "log"
+    port, _, _ = relay(http_reply("secretreply"), delay=1.2, log=log)
+    payload = history((1, b"secretone"), (2, b"two"), (1, b"secretthree"))
+    assert exchange(port, frame(REQUEST, payload))[0] == RESPONSE
+    took = logged(log, rf"relay: turns=3 bytes={len(payload)} result=ok (\d+\.\d)s")[1]
+    assert 1.2 <= float(took) < 2.0
+    assert "secret" not in log.read_text()
+
+
+@pytest.mark.parametrize("raw,line", [
+    (frame(REQUEST, history((1, b"a"), (2, b"b"))), "turns=2 bytes=13 result=err-1"),
+    (frame(REQUEST, b"hi"), "turns=0 bytes=2 result=err-1"),
+    (frame(REQUEST, length=65537), "turns=0 bytes=0 result=err-2"),
+], ids=["assistant-last", "plain-line", "too-large"])
+def test_a_rejected_request_logs_its_code(relay, tmp_path, raw, line):
+    log = tmp_path / "log"
+    port, _, _ = relay(http_reply("ok"), log=log)
+    assert exchange(port, raw)[0] == ERR
+    logged(log, rf"relay: {line} \d+\.\ds")
+
+
+@pytest.mark.parametrize("reply,code", [(None, 3), (b"HTTP/1.1 500 X\r\n\r\n", 4)])
+def test_an_upstream_failure_logs_its_code(relay, tmp_path, reply, code):
+    log = tmp_path / "log"
+    port, _, _ = relay(reply, upstream_port=free_port(), log=log)
+    assert err_code(exchange(port, ask())) == code
+    logged(log, rf"relay: turns=1 bytes=8 result=err-{code} \d+\.\ds")
+
+
+def test_a_client_that_leaves_is_logged_as_gone(relay, tmp_path):
+    log = tmp_path / "log"
+    relay(http_reply("ok"), log=log)  # the readiness probe connects and leaves
+    logged(log, r"relay: turns=0 bytes=0 result=gone \d+\.\ds")
