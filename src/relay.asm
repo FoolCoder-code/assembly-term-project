@@ -41,6 +41,8 @@ REPLY_CAP   equ 1 << 20
 %define UPSTREAM_RECV_S  300     ; cold model load plus generation
 %endif
 EAGAIN      equ 11
+REAP_S      equ 1           ; how often an idle relay collects finished children
+WNOHANG     equ 1
 
 ROLE_USER     equ 1
 TYPE_REQUEST  equ 1
@@ -132,10 +134,17 @@ _start:
     test rax, rax
     js listen_failed
     mov rbx, rax                ; listening fd
+    mov rdi, rax
+    mov esi, REAP_S             ; accept returns EAGAIN after this, to reap
+    xor edx, edx
+    call tcp_set_timeouts
 
 accept_loop:
+    call reap
     mov rdi, rbx
     call tcp_accept
+    cmp rax, -EAGAIN
+    je accept_loop
     test rax, rax
     js listen_failed
     mov r12, rax                ; client fd
@@ -175,6 +184,18 @@ die:
     mov eax, 60                 ; exit
     mov edi, ebx
     syscall
+
+; reap: collect every child that has exited.
+reap:
+    mov eax, 61                 ; wait4(-1, NULL, WNOHANG, NULL)
+    mov edi, -1
+    xor esi, esi
+    mov edx, WNOHANG
+    xor r10d, r10d
+    syscall
+    test rax, rax
+    jg reap
+    ret
 
 ; strlen: rdi=str -> rax
 strlen:
