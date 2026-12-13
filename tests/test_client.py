@@ -601,7 +601,7 @@ SAFE = "a[2Jbcd\n中文\t".encode()
 
 def test_reply_on_a_terminal_has_no_controls(relay_factory):
     relay = relay_factory(reply_frame(EVIL), reply_frame(b"ok"))
-    rc, screen, _, err = run_tty([CLIENT_BIN, relay.addr], b"q\nnext\n")
+    rc, screen, _, err = run_tty([CLIENT_BIN, relay.addr], b"q\nnext\n", env={"NO_COLOR": "1"})
     relay.thread.join(5)
     assert (rc, err) == (EXIT_OK, b"")
     assert SAFE in screen and b"\x1b[2J" not in screen and b"\x07" not in screen
@@ -615,7 +615,8 @@ def test_piped_reply_is_left_alone(relay_factory):
 
 def test_error_message_on_a_terminal_has_no_controls(relay_factory):
     relay = relay_factory(make_err(4, b"\x1b[31mred\x07"))
-    rc, screen, out, _ = run_tty([CLIENT_BIN, relay.addr], b"q\n", tty=("stderr",))
+    rc, screen, out, _ = run_tty([CLIENT_BIN, relay.addr], b"q\n", tty=("stderr",),
+                                 env={"NO_COLOR": "1"})
     assert (rc, out) == (EXIT_OK, b"")
     assert b"relay error 4: [31mred" in screen and b"\x07" not in screen
 
@@ -630,6 +631,7 @@ def session():
     open_sessions = []
 
     def start(*args, **kwargs):
+        kwargs.setdefault("env", {"NO_COLOR": "1"})
         open_sessions.append(Session([CLIENT_BIN, *args], **kwargs))
         return open_sessions[-1]
 
@@ -669,7 +671,7 @@ def test_help_lists_the_commands_and_sends_nothing(relay_factory, session, comma
 
 def test_piped_input_has_no_banner_or_prompt(relay_factory):
     relay = relay_factory(reply_frame(b"ok"))
-    rc, screen, _, err = run_tty([CLIENT_BIN, relay.addr], b"hi\n")
+    rc, screen, _, err = run_tty([CLIENT_BIN, relay.addr], b"hi\n", env={"NO_COLOR": "1"})
     assert (rc, screen, err) == (EXIT_OK, b"ok\n", b"")
 
 
@@ -688,3 +690,51 @@ def test_help_and_bye_work_with_piped_input(relay_factory):
     assert r.stdout.startswith(b"Commands:\n") and b"/bye" in r.stdout
     relay.close()
     assert not relay.connected
+
+
+# --- 顏色（ADR 0008）---
+
+BOLD, DIM, RED, YELLOW, RESET = b"\x1b[1m", b"\x1b[2m", b"\x1b[31m", b"\x1b[33m", b"\x1b[0m"
+USAGE = b"[tokens: prompt 1, completion 2, total 3]"
+
+
+@pytest.mark.parametrize("env", [{}, {"NO_COLOR": ""}, {"A": "1", "NO_COLORS": "1"}],
+                         ids=["unset", "empty", "other-names"])
+def test_usage_line_is_dim(relay_factory, env):
+    relay = relay_factory(reply_frame(b"hi\n" + USAGE), reply_frame(b"plain"))
+    rc, screen, _, _ = run_tty([CLIENT_BIN, relay.addr], b"q\nq\n", env=env)
+    assert (rc, screen) == (EXIT_OK, b"hi\n" + DIM + USAGE + RESET + b"\nplain\n")
+
+
+def test_prompt_is_bold(relay_factory, session):
+    relay = relay_factory()
+    s = session(relay.addr, env={})
+    s.expect(BOLD + PROMPT + RESET)
+
+
+def test_errors_are_red_and_notices_yellow(relay_factory):
+    relay = relay_factory(make_err(3, b"down"), None)
+    rc, screen, _, _ = run_tty([CLIENT_BIN, relay.addr], b"a\n/clear\nb\n", tty=("stderr",), env={})
+    assert screen == (RED + b"relay error 3: down\n" + RESET
+                      + YELLOW + b"history cleared\n" + RESET
+                      + RED + b"network error\n" + RESET)
+
+
+def test_dropped_notice_is_yellow(relay_factory):
+    relay = relay_factory(reply_frame(b"y" * FRAME_MAX), reply_frame(b"ok"))
+    rc, screen, _, _ = run_tty([CLIENT_BIN, relay.addr], b"a\nb\n", tty=("stderr",), env={})
+    assert screen == YELLOW + DROPPED + RESET
+
+
+@pytest.mark.parametrize("env", [{"NO_COLOR": "1"}, {"X": "", "NO_COLOR": "0"}])
+def test_no_color_turns_color_off(relay_factory, env):
+    relay = relay_factory(reply_frame(b"hi\n" + USAGE))
+    rc, screen, _, _ = run_tty([CLIENT_BIN, relay.addr], b"q\n", env=env)
+    assert screen == b"hi\n" + USAGE + b"\n"
+
+
+def test_pipes_get_no_color(relay_factory):
+    relay = relay_factory(make_err(3, b"down"), reply_frame(b"hi\n" + USAGE))
+    r = subprocess.run([str(CLIENT_BIN), relay.addr], input=b"a\nb\n", capture_output=True,
+                       env={}, timeout=10)
+    assert (r.stdout, r.stderr) == (b"hi\n" + USAGE + b"\n", b"relay error 3: down\n")
