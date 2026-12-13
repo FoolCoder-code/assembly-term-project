@@ -34,11 +34,11 @@ $(BUILD)/flags: $(BUILD)/flags.o $(BUILD)/frame.o $(BUILD)/tcp.o
 
 # libclient.so: 讓 Python 用 ctypes 測 client.asm 的 parse_addr。
 # 一起連 frame.o、tcp.o，_start 用到的 extern 才找得到。
-$(BUILD)/libclient.so: $(BUILD)/client.o $(BUILD)/frame.o $(BUILD)/tcp.o
+$(BUILD)/libclient.so: $(BUILD)/client.o $(BUILD)/history.o $(BUILD)/frame.o $(BUILD)/tcp.o
 	$(LD) -shared -o $@ $^
 
 # 聊天 client：讀一行，送 REQUEST frame 給 relay，印出回覆。用法：build/client IP:PORT
-$(BUILD)/client: $(BUILD)/client.o $(BUILD)/frame.o $(BUILD)/tcp.o
+$(BUILD)/client: $(BUILD)/client.o $(BUILD)/history.o $(BUILD)/frame.o $(BUILD)/tcp.o
 	$(LD) -o $@ $^
 
 test: all

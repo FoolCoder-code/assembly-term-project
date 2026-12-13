@@ -15,7 +15,8 @@ extern send_all
 extern recv_some
 extern frame_read
 extern frame_write
-extern http_build_chat_body
+extern http_build_history_body
+extern history_next
 extern http_build_request
 extern http_read_reply
 extern http_extract_content
@@ -25,7 +26,8 @@ global _start
 
 FRAME_MAX   equ 65536
 MODEL_MAX   equ 256
-BODY_CAP    equ 6 * (FRAME_MAX + MODEL_MAX) + 4096   ; worst case: every byte becomes \u00XX
+; Worst case: a frame of empty turns grows under 7x, a model byte up to 6x.
+BODY_CAP    equ 7 * FRAME_MAX + 6 * MODEL_MAX + 4096
 REQ_CAP     equ BODY_CAP + 4096                      ; plus the HTTP headers
 REPLY_CAP   equ 1 << 20
 
@@ -40,6 +42,7 @@ REPLY_CAP   equ 1 << 20
 %endif
 EAGAIN      equ 11
 
+ROLE_USER     equ 1
 TYPE_REQUEST  equ 1
 TYPE_RESPONSE equ 2
 TYPE_ERR      equ 3
@@ -82,6 +85,9 @@ model:      resq 1
 model_len:  resq 1
 rtype:      resb 1
 rflags:     resb 1
+role:       resb 1          ; one turn of the request, for history_next
+turn_text:  resq 1
+turn_len:   resq 1
 request:    resb FRAME_MAX  ; payload from the client
 content:    resb FRAME_MAX  ; reply text to the client
 body:       resb BODY_CAP
@@ -197,13 +203,32 @@ serve:
     test byte [rflags], FLAG_MORE
     jnz .bad_header             ; this relay does not join frames
 
+    xor r13d, r13d              ; walk the history: offset
+    mov byte [role], 0          ; stays 0 if there are no turns
+.check_turn:
+    lea rdi, [request]
+    mov rsi, r12
+    mov rdx, r13
+    lea rcx, [role]
+    lea r8, [turn_text]
+    lea r9, [turn_len]
+    call history_next
+    test rax, rax
+    js .bad_header
+    jz .checked
+    mov r13, rax
+    jmp .check_turn
+.checked:
+    cmp byte [role], ROLE_USER  ; the last turn is the new line
+    jne .bad_header
+
     lea rdi, [body]
     mov esi, BODY_CAP
     mov rdx, [model]
     mov rcx, [model_len]
     lea r8, [request]
     mov r9, r12
-    call http_build_chat_body   ; cannot fail: BODY_CAP covers the worst case
+    call http_build_history_body ; cannot fail: checked above, and BODY_CAP covers the worst case
     test rax, rax
     js .bad_reply
 

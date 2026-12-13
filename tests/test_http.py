@@ -23,9 +23,6 @@ def lib():
     # long http_build_request(char *dst, size_t cap, const char *host, size_t host_len, const char *body, size_t body_len)
     l.http_build_request.argtypes = [vp, sz, vp, sz, vp, sz]
     l.http_build_request.restype = lo
-    # long http_build_chat_body(char *dst, size_t cap, const char *model, size_t model_len, const char *text, size_t text_len)
-    l.http_build_chat_body.argtypes = [vp, sz, vp, sz, vp, sz]
-    l.http_build_chat_body.restype = lo
     # long http_read_reply(long fd, char *buf, size_t cap)
     l.http_read_reply.argtypes = [lo, vp, sz]
     l.http_read_reply.restype = lo
@@ -53,10 +50,6 @@ def call_buf(fn, cap, *args):
     buf = ctypes.create_string_buffer(cap)
     rc = fn(ctypes.addressof(buf), cap, *args)
     return rc, buf.raw[:rc] if rc >= 0 else b""
-
-
-def build_body(lib, text, cap=4096):
-    return call_buf(lib.http_build_chat_body, cap, MODEL, len(MODEL), text, len(text))
 
 
 def build_request(lib, body, cap=4096):
@@ -100,23 +93,6 @@ def test_request_content_length_counts_utf8_bytes(lib):
 
 def test_request_too_small_returns_error(lib):
     rc, _ = build_request(lib, b"{}", cap=20)
-    assert rc == ERR_TOO_SMALL
-
-
-# --- build chat body ---
-
-def test_chat_body_is_valid_json_with_escaped_text(lib):
-    text = 'say "hi"\nnow \\ 你好'.encode("utf-8")
-    rc, body = build_body(lib, text)
-    assert rc == len(body)
-    parsed = json.loads(body)
-    assert parsed["model"] == MODEL.decode()
-    assert parsed["stream"] is False
-    assert parsed["messages"] == [{"role": "user", "content": text.decode("utf-8")}]
-
-
-def test_chat_body_too_small_returns_error(lib):
-    rc, _ = build_body(lib, b"hello world", cap=30)
     assert rc == ERR_TOO_SMALL
 
 
@@ -254,7 +230,7 @@ def test_full_exchange_with_fake_server(lib):
 
     threading.Thread(target=run, daemon=True).start()
 
-    _, body = build_body(lib, "ping 中".encode("utf-8"))
+    _, body = build_history_body(lib, history((1, "ping 中".encode("utf-8"))))
     _, req = build_request(lib, body)
     fd = lib.tcp_connect(0x7F000001, s.getsockname()[1])
     assert lib.send_all(fd, req, len(req)) == 0

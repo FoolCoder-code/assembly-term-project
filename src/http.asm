@@ -1,7 +1,6 @@
 ; HTTP/1.0 client for llama-swap: build a chat request, read the reply, extract content.
 ; Errors: -1 malformed, -2 buffer too small, -3 status not 200, -4 reply larger than buffer; socket errors are -errno.
 ; http_build_request(dst, cap, host, host_len, body, body_len)      -> bytes written
-; http_build_chat_body(dst, cap, model, model_len, text, text_len)  -> bytes written (text is JSON-escaped)
 ; http_build_history_body(dst, cap, model, model_len, history, len)  -> bytes written (ADR 0005 payload)
 ;   -1 if the history is malformed, -2 if dst is too small. Worst case under 7 bytes per history byte.
 ; http_read_reply(fd, buf, cap)                                      -> bytes read until EOF
@@ -15,7 +14,6 @@ extern recv_some
 extern history_next
 
 global http_build_request:function
-global http_build_chat_body:function
 global http_build_history_body:function
 global http_read_reply:function
 global http_extract_content:function
@@ -30,10 +28,6 @@ req_tail:       db 13, 10, "Connection: close", 13, 10, 13, 10
 req_tail_len    equ $ - req_tail
 chat_pre1:      db '{"model":"'
 chat_pre1_len   equ $ - chat_pre1
-chat_pre2:      db '","stream":false,"messages":[{"role":"user","content":"'
-chat_pre2_len   equ $ - chat_pre2
-chat_post:      db '"}]}'
-chat_post_len   equ $ - chat_post
 hist_mid:       db '","stream":false,"messages":['
 hist_mid_len    equ $ - hist_mid
 msg_user:       db '{"role":"user","content":"'
@@ -143,61 +137,6 @@ http_build_request:
     pop r12
     pop rbp
     pop rbx
-    ret
-
-; http_build_chat_body: rdi=dst rsi=cap rdx=model rcx=model_len r8=text r9=text_len
-; text_len is pushed first, so it sits at [rsp+48] once the other pushes are done.
-http_build_chat_body:
-    push r9
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    push rbp
-
-    mov rbx, rdi                 ; cursor
-    mov r12, rdi                 ; start
-    lea r13, [rdi + rsi]         ; end
-    mov r14, rdx
-    mov r15, rcx
-    mov rbp, r8
-
-    lea rsi, [chat_pre1]
-    mov edx, chat_pre1_len
-    call put_bytes
-    test rax, rax
-    js .cb_out
-    mov rsi, r14
-    mov rdx, r15
-    call escape_into
-    test rax, rax
-    js .cb_out
-    lea rsi, [chat_pre2]
-    mov edx, chat_pre2_len
-    call put_bytes
-    test rax, rax
-    js .cb_out
-    mov rsi, rbp
-    mov rdx, [rsp + 48]          ; text_len
-    call escape_into
-    test rax, rax
-    js .cb_out
-    lea rsi, [chat_post]
-    mov edx, chat_post_len
-    call put_bytes
-    test rax, rax
-    js .cb_out
-    mov rax, rbx
-    sub rax, r12
-.cb_out:
-    pop rbp
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    add rsp, 8
     ret
 
 ; http_build_history_body: rdi=dst rsi=cap rdx=model rcx=model_len r8=history r9=history_len

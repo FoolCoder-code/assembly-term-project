@@ -7,6 +7,8 @@ extern tcp_connect          ; tcp.asm
 extern tcp_close            ; tcp.asm
 extern frame_write          ; frame.asm
 extern frame_read           ; frame.asm
+extern history_init         ; history.asm
+extern history_append       ; history.asm
 
 global _start               ; 程式進入點，ld 會找這個名字
 global parse_addr:function  ; 公開給 ctypes 測試用（build/libclient.so）
@@ -38,6 +40,7 @@ OCTET_MAX   equ 255             ; IP 每一段的上限
 PORT_MAX    equ 65535
 NUM_SIZE    equ 5               ; fmt_uint 的 buffer：65535 最多 5 位數
 
+ROLE_USER   equ 1               ; history 的角色（ADR 0005）
 REQUEST     equ 1               ; frame type（ADR 0001）
 RESPONSE    equ 2
 ERR         equ 3
@@ -61,7 +64,7 @@ msg_usage:          db "usage: client IP:PORT", 10
 msg_usage_len       equ $ - msg_usage
 msg_bad_addr:       db "bad address: use IP:PORT, e.g. 127.0.0.1:9000", 10
 msg_bad_addr_len    equ $ - msg_bad_addr
-msg_too_long:       db "line too long: max 65536 bytes", 10
+msg_too_long:       db "line too long: max 65530 bytes", 10
 msg_too_long_len    equ $ - msg_too_long
 msg_net:            db "network error", 10
 msg_net_len         equ $ - msg_net
@@ -77,6 +80,7 @@ nl:                 db 10                  ; 單獨一個換行
 ; ---- 執行時才寫入的 buffer（.bss 啟動時全部是 0）----
 section .bss
 buf:    resb BUF_SIZE       ; 送和收共用：先放讀到的一行，送完再拿來收回覆
+hist:   resb FRAME_MAX      ; REQUEST 的 payload：對話紀錄（ADR 0005）
 ip:     resd 1              ; parse_addr 寫入的 IP（host 位元組序）
 port:   resw 1              ; parse_addr 寫入的 port
 rtype:  resb 1              ; frame_read 寫入收到的 type
@@ -281,6 +285,21 @@ _start:
     cmp rax , 0
     jl .net_fail                ; 讀取錯誤（-4）→ exit 1；這時還沒連線，不用 close
     mov r15 , rax               ; r15 = 這一行的長度
+
+    ; ---- 3.5 把這一行包成一筆 user 紀錄 ----
+    lea rdi , [hist]
+    mov esi , FRAME_MAX
+    call history_init wrt ..plt ; rax = 目前長度（1，只有 marker）
+    lea rdi , [hist]
+    mov rsi , rax
+    mov edx , FRAME_MAX
+    mov ecx , ROLE_USER
+    lea r8 , [buf]
+    mov r9 , r15
+    call history_append wrt ..plt   ; rax = 新長度 / -2 = 放不下
+    test rax , rax
+    js .too_long                ; 超過 65530（marker 1 + 紀錄 header 5）→ exit 2
+    mov r15 , rax               ; r15 = payload 長度
                                 ; 到這裡參數和輸入都檢查完了，還沒連線，所以錯誤時什麼都不會送出
 
     ; ---- 4. 連線 ----
@@ -295,7 +314,7 @@ _start:
     mov rdi , rbx
     mov esi , REQUEST
     mov edx , 0                 ; flags
-    lea rcx , [buf]
+    lea rcx , [hist]
     mov r8 , r15                ; 長度
     call frame_write wrt ..plt
     cmp rax , 0
