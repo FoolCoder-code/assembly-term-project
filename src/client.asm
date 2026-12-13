@@ -1,0 +1,472 @@
+; 聊天 client：從 stdin 讀一行，用 REQUEST frame 送給 relay，印出回覆
+; 用法：build/client IP:PORT
+default rel
+
+; ---- 其他檔案的函數（呼叫時要寫 call xxx wrt ..plt）----
+extern tcp_connect          ; tcp.asm
+extern tcp_close            ; tcp.asm
+extern frame_write          ; frame.asm
+extern frame_read           ; frame.asm
+
+global _start               ; 程式進入點，ld 會找這個名字
+global parse_addr:function  ; 公開給 ctypes 測試用（build/libclient.so）
+
+
+; 保存 callee-saved 暫存器。push 5 個，所以之後 call 別人時 stack 是對齊的
+    %macro SAVE_REGS 0
+        push rbx
+        push r12
+        push r13
+        push r14
+        push r15
+    %endmacro
+
+    ; 還原，順序跟 SAVE_REGS 相反
+    %macro RESTORE_REGS 0
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbx
+    %endmacro
+
+
+; ---- 常數 ----
+FRAME_MAX   equ 65536
+BUF_SIZE    equ FRAME_MAX + 1   ; 多 1 byte，剛好 65536 bytes 的一行後面的 '\n' 才有地方讀進來
+OCTET_MAX   equ 255             ; IP 每一段的上限
+PORT_MAX    equ 65535
+NUM_SIZE    equ 5               ; fmt_uint 的 buffer：65535 最多 5 位數
+
+REQUEST     equ 1               ; frame type（ADR 0001）
+RESPONSE    equ 2
+ERR         equ 3
+
+SYS_READ    equ 0
+SYS_WRITE   equ 1
+SYS_EXIT    equ 60
+STDIN       equ 0
+STDOUT      equ 1
+STDERR      equ 2
+
+EXIT_OK     equ 0
+EXIT_NET    equ 1
+EXIT_USAGE  equ 2
+EXIT_RELAY  equ 3               ; relay 回了 ERR frame
+
+
+; ---- 錯誤訊息（印到 stderr；10 是換行 '\n'）----
+section .data
+msg_usage:          db "usage: client IP:PORT", 10
+msg_usage_len       equ $ - msg_usage
+msg_bad_addr:       db "bad address: use IP:PORT, e.g. 127.0.0.1:9000", 10
+msg_bad_addr_len    equ $ - msg_bad_addr
+msg_too_long:       db "line too long: max 65536 bytes", 10
+msg_too_long_len    equ $ - msg_too_long
+msg_net:            db "network error", 10
+msg_net_len         equ $ - msg_net
+msg_bad_reply:      db "bad reply from relay", 10
+msg_bad_reply_len   equ $ - msg_bad_reply
+msg_relay_err:      db "relay error "      ; 後面接錯誤碼，所以沒有換行
+msg_relay_err_len   equ $ - msg_relay_err
+msg_colon:          db ": "                ; 錯誤碼和訊息中間
+msg_colon_len       equ $ - msg_colon
+nl:                 db 10                  ; 單獨一個換行
+
+
+; ---- 執行時才寫入的 buffer（.bss 啟動時全部是 0）----
+section .bss
+buf:    resb BUF_SIZE       ; 送和收共用：先放讀到的一行，送完再拿來收回覆
+ip:     resd 1              ; parse_addr 寫入的 IP（host 位元組序）
+port:   resw 1              ; parse_addr 寫入的 port
+rtype:  resb 1              ; frame_read 寫入收到的 type
+rflags: resb 1              ; frame_read 寫入收到的 flags（用不到，但 frame_read 需要地方寫）
+numbuf: resb NUM_SIZE       ; fmt_uint 把錯誤碼轉成文字寫在這裡
+
+
+section .text
+;parse_num 對照表（只在 client.asm 內部用，不加 global）
+;參數      暫存器   意思
+;str       rdi      指標：從這裡開始讀數字
+;max       rsi      允許的最大值（值），例如 255、65535
+;回傳 rax  意思
+;>= 0      讀到的數字（0 ~ max）
+;-1        一個數字都沒有，或超過 max
+;回傳 rdx  意思
+;指標      成功時：停下來的那個字元的位置（第一個不是 '0'~'9' 的字元）
+parse_num:                  ; leaf function：只用 caller-saved 暫存器，不用 push/pop
+    mov rax , 0             ; 累計值 = 0
+    mov r8 , rdi            ; 記住起點，最後用來判斷有沒有讀到數字
+    .while:
+    movzx r9 , byte[rdi]    ; 讀 1 個字元，高位補 0
+    sub r9, '0'             ; ASCII 轉數字：'0'~'9'（48~57）→ 0~9
+    cmp r9 , 9              ; 減完後應該是 0~9
+    ja .done                ; 無號比較：不是數字（'.'、':'、結尾的 0 減完是負數 = 很大的無號數）→ 停下來，不是錯誤
+    imul rax, rax, 10       ; rax = rax × 10，往左移一個十進位位數
+    add rax , r9            ; 加上這一位數字
+    cmp rax , rsi           ; 跟上限 max 比較
+    ja .error               ; 超過 max → 不合法；每位都檢查，所以不會溢位
+    inc rdi                 ; 指標往後移到下一個字元
+    jmp .while              ; 繼續讀
+
+    .done:
+    cmp rdi, r8             ; 停下來的位置 == 起點？
+    je .error               ; 是 → 一個數字都沒讀到（例如 "1..2" 或 "a.b"）
+    mov rdx , rdi           ; 第二個回傳值：停下來的那個字元的位置
+    ret                     ; rax 已經是結果
+    .error:
+    mov rax , -1            ; 沒有數字或超過 max：回傳 -1
+    ret
+
+;parse_addr 對照表（global，給 ctypes 測試用）
+;參數      暫存器   意思
+;str       rdi      指標：要解析的字串（以 0 結尾，就是 argv[1]），例如 "127.0.0.1:9000"
+;ip        rsi      指標：成功時把 IP 寫到這裡（4 bytes，host 位元組序，例如 127.0.0.1 = 0x7F000001）
+;port      rdx      指標：成功時把 port 寫到這裡（2 bytes，1~65535）
+;回傳 rax  意思
+;0         成功
+;-1        格式錯誤：不是「4 段 0~255 用 '.' 隔開 + ':' + 1~65535」，或結尾多了別的字元；失敗時 ip、port 都不會被寫
+parse_addr:
+    SAVE_REGS               ; 會 call parse_num，要跨 call 記住 5 個值 → 用 callee-saved；push 5 個剛好對齊
+    mov rbx , rdi           ; rbx = 目前讀到哪裡（一開始是字串開頭）
+    mov r12 , rsi           ; r12 = ip 要寫到哪裡
+    mov r13 , rdx           ; r13 = port 要寫到哪裡（call parse_num 會蓋掉 rsi、rdx，所以先搬走）
+    mov r14, 0              ; r14 = IP 累計值
+    mov r15, 0              ; r15 = 已經讀了幾段
+    .for:
+    mov rdi, rbx            ; 從目前的位置開始讀
+    mov rsi, OCTET_MAX      ; 每一段 0~255
+    call parse_num          ; 同一個檔案：直接 call；rax = 數字 / -1，rdx = 停下來的位置
+    cmp rax , 0
+    jl .error               ; 沒有數字或超過 255
+    shl r14d, 8             ; 前面的段往左移 1 byte
+    or r14d, eax            ; 放進這一段，例如 127.0.0.1 → 0x7F000001（host 位元組序）
+    mov rbx , rdx           ; rbx 指向分隔字元（下一次 call 會蓋掉 rdx，所以存起來）
+    inc r15                 ; 第 r15 段讀完了
+    cmp r15 , 4
+    je .readPort            ; 4 段都讀完 → 後面要接 ':'
+    cmp byte [rbx] , '.'    ; 第 1~3 段後面要接 '.'
+    jne .error              ; 擋掉段數太少（"1.2.3:80"）和段數太多（"1.2.3.4.5:80"）
+    inc rbx                 ; 跳過 '.'
+    jmp .for
+
+    .readPort:
+    cmp byte [rbx] , ':'    ; 第 4 段後面要接 ':'
+    jne .error
+    inc rbx                 ; 跳過 ':'
+    mov rdi, rbx
+    mov rsi, PORT_MAX       ; port 上限 65535
+    call parse_num
+    cmp rax, 0
+    jle .error              ; 有號比較：-1（格式錯誤）和 0（port 0 不能連）都擋掉
+    cmp byte [rdx], 0       ; port 後面必須是字串結尾
+    jne .error              ; 擋掉 "1.2.3.4:80x"
+    mov [r12] , r14d        ; 全部檢查通過才寫入：IP 4 bytes
+    mov [r13] , ax          ; port 2 bytes（寫 eax 會多蓋到後面 2 bytes）
+    xor rax , rax           ; 成功回 0
+    jmp .out
+
+    .error:
+    mov rax, -1             ; 格式錯誤；ip、port 都沒被寫
+    .out:
+    RESTORE_REGS            ; 還原，順序跟 SAVE_REGS 相反
+    ret
+
+
+;read_line 對照表（只在 client.asm 內部用，不加 global）
+;參數      暫存器   意思
+;buf       rdi      指標：讀進來的這一行寫到這裡（至少要有 cap 個 byte）
+;cap       rsi      buffer 大小（值），傳 BUF_SIZE = 65537
+;回傳 rax  意思
+;>= 0      這一行的長度（不含 '\n'，0 ~ 65536；0 = 空行或直接 EOF）
+;-2        太長：超過 65536 bytes 還沒遇到 '\n' 或 EOF
+;-4        讀取錯誤（read 回 < 0，而且不是 EINTR）
+read_line:                  ; leaf function（只有 syscall）：r8~r10 不會被 syscall 破壞，不用 push/pop
+    mov r8 , rdi            ; r8 = buf 指標（rdi 等一下要放 read 的 fd，會被蓋掉）
+    mov r9 , rsi            ; r9 = cap = BUF_SIZE = 65537
+    mov r10 , 0             ; r10 = got，已經讀了幾個 byte
+
+    .while:
+    cmp r10, r9             ; buffer 滿了嗎？（got == 65537）
+    jae .toolong            ; 讀滿了還沒遇到 '\n' 或 EOF → 這一行超過 65536
+    .readStd:               ; EINTR 重試從這裡開始：rax 要重新設定成 SYS_READ
+    mov eax , SYS_READ      ; syscall 編號：read
+    mov edi , STDIN         ; fd 0
+    lea rsi, [r8+r10]       ; 寫到 buf + got
+    mov rdx , 1             ; 一次只讀 1 byte：看到 '\n' 就停，不會多讀到下一行
+    syscall                 ; rax = 1 / 0 = EOF / < 0 = -errno；會破壞 rcx、r11
+    cmp rax, -4             ; -EINTR（被訊號打斷，跟專案的 -4 無關，只是數字一樣）
+    je .readStd             ; 重讀一次
+    cmp rax, 0
+    je .done                ; = 0：EOF，沒有換行也算讀完一行
+    jl .error               ; < 0：讀取錯誤
+
+    cmp byte [r8+r10], 10   ; 剛讀到的是 '\n' 嗎？（中文的 UTF-8 每個 byte 都 >= 0x80，不會誤判）
+    je .done                ; 是 → 這一行結束；不 inc，所以 '\n' 不算進長度
+    inc r10                 ; got += 1
+    jmp .while              ; 繼續讀
+
+    .done:
+    mov rax , r10           ; 回傳這一行的長度（0 ~ 65536）
+    ret
+    .toolong:
+    mov rax , -2            ; 太長
+    ret
+    .error:
+    mov rax , -4            ; 讀取錯誤：把各種 -errno 統一成 -4
+    ret
+
+
+
+
+;fmt_uint 對照表（只在 client.asm 內部用，不加 global）
+;參數      暫存器   意思
+;end       rdi      指標：buffer 的尾巴（最後一個 byte 的下一個位置），數字會從這裡往前寫
+;value     rsi      要轉換的數字（值），0 ~ 65535
+;回傳 rax  意思
+;指標      第一個數字字元的位置；長度 = end − rax
+fmt_uint:
+    mov rax , rsi           ; 被除數 = value（div 固定拿 rdx:rax 來除）
+    mov ecx , 10            ; 除數 10
+
+    .while:
+    mov edx , 0             ; div 除的是 rdx:rax，rdx 一定要先清成 0，不然會算錯甚至當掉
+    div rcx                 ; rax = 商，rdx = 餘數（0~9，就是目前的個位數）
+    add dl , '0'            ; 數字 0~9 → 字元 '0'~'9'
+    dec rdi                 ; 從尾巴往前一格
+    mov [rdi] , dl          ; 寫入這一位
+    test rax , rax          ; 商還沒變 0 → 還有更高的位數
+    jnz .while              ; 先做再檢查，所以 value = 0 也會寫出 "0"
+
+    mov rax , rdi           ; 回傳第一個數字字元的位置
+    ret
+
+
+
+;_start 對照表（build/client IP:PORT）
+;參數      位置          意思
+;argc      [rsp]         命令列參數的個數（值），必須是 2
+;argv[0]   [rsp+8]       指標：程式名稱字串（用不到）
+;addr      [rsp+16]      指標：IP:PORT 字串，例如 "100.64.0.1:9000"，要用 parse_addr 拆成 ip 和 port
+;line      fd 0 (stdin)  使用者輸入的一行，讀到 '\n' 或 EOF 為止，'\n' 不送出，最多 65536 bytes
+;輸出      位置          意思
+;回覆      fd 1 (stdout) 收到 RESPONSE 時：payload 原始 bytes，後面加一個 '\n'
+;錯誤訊息  fd 2 (stderr) 失敗時：一行錯誤說明；收到 ERR 時印 "relay error 碼: 訊息"；這時 stdout 什麼都不印
+;結束碼    exit (edi)    意思
+;0         成功，收到 RESPONSE 並印出
+;1         網路錯誤（連不上、送出失敗、回覆不合法或中途斷線）、stdin 讀取錯誤
+;2         用法錯誤（argc 不是 2、IP:PORT 不合法、這一行超過 65536 bytes）
+;3         relay 回了 ERR frame
+_start:
+                            
+                            
+    ; ---- 1. 檢查參數數量 ----
+    cmp qword [rsp] , 2         ; argc 必須是 2（程式名稱 + IP:PORT）
+    jne .usage
+
+    ; ---- 2. 解析 IP:PORT ----
+    mov rdi , [rsp + 16]        ; argv[1]：IP:PORT 字串的位址（用 mov 拿出指標的值）
+    lea rsi , [ip]              ; 指標：ip 寫到這裡
+    lea rdx , [port]            ; 指標：port 寫到這裡
+    call parse_addr             ; 同一個檔案：直接 call，不加 wrt ..plt
+    cmp rax , 0
+    jne .bad_addr
+
+    ; ---- 3. 讀一行 ----
+    lea rdi , [buf]
+    mov rsi , BUF_SIZE          ; 65537：多 1 byte 給剛好 65536 bytes 那一行的 '\n'
+    call read_line
+    cmp rax , -2
+    je .too_long                ; 超過 65536 → exit 2
+    cmp rax , 0
+    jl .net_fail                ; 讀取錯誤（-4）→ exit 1；這時還沒連線，不用 close
+    mov r15 , rax               ; r15 = 這一行的長度
+                                ; 到這裡參數和輸入都檢查完了，還沒連線，所以錯誤時什麼都不會送出
+
+    ; ---- 4. 連線 ----
+    mov edi , [ip]              ; IP（host 位元組序，tcp_connect 自己會轉）
+    movzx esi , word [port]     ; port 只有 2 bytes，用 movzx 讀，高位補 0
+    call tcp_connect wrt ..plt  ; rax = socket 號碼 / < 0 = -errno（失敗時它自己已經 close 了）
+    cmp rax , 0
+    jl .net_fail
+    mov rbx , rax               ; rbx = socket 號碼
+
+    ; ---- 5. 送 REQUEST（flags 固定 0，ADR 0001）----
+    mov rdi , rbx
+    mov esi , REQUEST
+    mov edx , 0                 ; flags
+    lea rcx , [buf]
+    mov r8 , r15                ; 長度
+    call frame_write wrt ..plt
+    cmp rax , 0
+    jl .close_fail              ; 已經連線了，要先 close
+
+    ; ---- 6. 收回覆 ----
+    mov rdi , rbx
+    lea rsi , [buf]             ; 送出的那一行已經用不到，buf 拿來收回覆
+    lea rdx , [rtype]           ; 指標：type 寫到這裡
+    lea rcx , [rflags]          ; 指標：flags 寫到這裡
+    call frame_read wrt ..plt   ; rax = payload 長度 / < 0 = 錯誤
+    cmp rax , 0
+    jl .close_fail              ; 失敗：buf、rtype 的內容不可信，不能印
+    mov r15 , rax               ; r15 = 收到的 payload 長度（送出的長度已經用不到）
+
+    ; ---- 7. 關閉連線 ----
+    mov rdi , rbx
+    call tcp_close wrt ..plt    ; 之後的錯誤都跳 .bad_reply，不能再跳 .close_fail（會 close 兩次）
+
+    ; ---- 8. 依照 type 分流 ----
+    cmp byte [rtype] , RESPONSE
+    je .got_response
+    cmp byte [rtype] , ERR
+    je .got_err
+    jmp .bad_reply              ; type 1（REQUEST）只能 client → relay，relay 回這個是錯的
+
+    ; ---- 9. RESPONSE：payload 印到 stdout，再加一個換行 ----
+.got_response:
+    mov eax , SYS_WRITE
+    mov edi , STDOUT
+    lea rsi , [buf]
+    mov rdx , r15               
+    syscall
+    mov eax , SYS_WRITE         
+    mov edi , STDOUT
+    lea rsi , [nl]
+    mov edx , 1
+    syscall
+    ; shortcut: 跟 flags.asm 一樣，stdout 短寫不重試
+    mov edi , EXIT_OK
+    jmp .exit
+
+    ; ---- 10. ERR：印 "relay error 碼: 訊息" 到 stderr ----
+.got_err:
+    cmp r15 , 2
+    jb .bad_reply               ; 無號比較：payload 至少要有 2 bytes 的錯誤碼
+    movzx r12d , word [buf]     ; 錯誤碼，big-endian（例如 4 在線路上是 00 04）
+    rol r12w , 8                ; 對調 2 個 byte → host 位元組序；r12 是 callee-saved，syscall 不會動它
+
+    mov eax , SYS_WRITE
+    mov edi , STDERR
+    lea rsi , [msg_relay_err]
+    mov edx , msg_relay_err_len
+    syscall
+
+    lea rdi , [numbuf + NUM_SIZE]   ; 尾巴：fmt_uint 從這裡往前寫
+    mov rsi , r12
+    call fmt_uint               ; rax = 第一個數字字元的位置
+    mov rsi , rax
+    lea rdx , [numbuf + NUM_SIZE]
+    sub rdx , rsi               ; 長度 = 尾巴 − 開頭
+    mov eax , SYS_WRITE
+    mov edi , STDERR
+    syscall
+
+    mov eax , SYS_WRITE
+    mov edi , STDERR
+    lea rsi , [msg_colon]
+    mov edx , msg_colon_len
+    syscall
+
+    mov eax , SYS_WRITE
+    mov edi , STDERR
+    lea rsi , [buf + 2]         ; 訊息在錯誤碼後面
+    mov rdx , r15
+    sub rdx , 2                 ; 訊息長度 = payload 長度 − 2（上面已經確認 >= 2）
+    syscall
+
+    mov eax , SYS_WRITE
+    mov edi , STDERR
+    lea rsi , [nl]
+    mov edx , 1
+    syscall
+
+    mov edi , EXIT_RELAY
+    jmp .exit
+
+    ; ---- 出口：每個 label 只放好 rsi = 訊息、edx = 長度、r14d = 結束碼，再跳 .die ----
+.usage:
+    lea rsi , [msg_usage]
+    mov edx , msg_usage_len
+    mov r14d , EXIT_USAGE
+    jmp .die
+.bad_addr:
+    lea rsi , [msg_bad_addr]
+    mov edx , msg_bad_addr_len
+    mov r14d , EXIT_USAGE
+    jmp .die
+.too_long:
+    lea rsi , [msg_too_long]
+    mov edx , msg_too_long_len
+    mov r14d , EXIT_USAGE
+    jmp .die
+.close_fail:                    ; 已經連線（rbx 有 fd）才能跳來這裡
+    mov rdi , rbx
+    call tcp_close wrt ..plt    ; call 會破壞 rsi、rdx，所以訊息要在這之後才放
+    ; 不 jmp，直接往下執行 .net_fail
+.net_fail:
+    lea rsi , [msg_net]
+    mov edx , msg_net_len
+    mov r14d , EXIT_NET
+    jmp .die
+.bad_reply:                     ; 連線已經關了，不能再 close
+    lea rsi , [msg_bad_reply]
+    mov edx , msg_bad_reply_len
+    mov r14d , EXIT_NET
+    ; 下一個就是 .die，不用 jmp
+.die:
+    mov eax , SYS_WRITE
+    mov edi , STDERR            ; 錯誤訊息印到 stderr，不會混進 stdout
+    syscall                     ; syscall 只破壞 rax、rcx、r11，r14 還在
+    mov edi , r14d              ; 結束碼
+.exit:                          ; edi = 結束碼
+    mov eax , SYS_EXIT
+    syscall
+
+
+
+
+
+section .note.GNU-stack noalloc noexec nowrite progbits   ; 避免 linker 警告
+
+
+;tcp_connect 對照表（tcp.asm，別的檔案 → extern + wrt ..plt）
+;參數      暫存器   意思
+;ip        rdi      IP（只看 edi，host 位元組序，例如 0x7F000001）
+;port      rsi      port（只看 si，host 位元組序，例如 9000）
+;回傳 rax  意思
+;>= 0      socket 號碼（fd）
+;< 0       錯誤（-errno），例如 -111 = 連線被拒；失敗時它已經自己 close 了
+
+
+;frame_write 對照表（frame.asm，別的檔案 → extern + wrt ..plt）
+;參數      暫存器   意思
+;fd        rdi      socket 號碼
+;type      rsi      frame 的 type（只看 sil）；client 固定傳 REQUEST = 1
+;flags     rdx      frame 的 flags（只看 dl）；client 固定傳 0（ADR 0001）
+;payload   rcx      payload 在哪裡（buf 的位址）
+;length    r8       payload 有幾個 byte（0 ~ 65536）
+;回傳 rax  意思
+;0         成功，header 和 payload 全部送出
+;-1        type 或 flags 不合法，什麼都沒送
+;-2        length 超過 65536，什麼都沒送
+;-4        網路錯誤，可能已經送出一部分
+
+
+;frame_read 對照表（frame.asm，別的檔案 → extern + wrt ..plt）
+;參數      暫存器   意思
+;fd        rdi      socket 號碼
+;payload   rsi      payload 要寫到哪裡（呼叫者要準備至少 65536 bytes）
+;type      rdx      指標：成功時把 type 寫到這裡（1 byte）
+;flags     rcx      指標：成功時把 flags 寫到這裡（1 byte）
+;回傳 rax  意思
+;>= 0      成功，值 = payload 的長度（0 也是合法的）
+;-1        header 不合法（version、type、reserved、保留 flag bit 有錯），payload 沒讀
+;-2        length 超過 65536，payload 一個 byte 都沒讀
+;-3        讀到一半對方關閉連線
+;-4        網路錯誤
+
+
+;tcp_close 對照表（tcp.asm，別的檔案 → extern + wrt ..plt）
+;參數      暫存器   意思
+;fd        rdi      要關閉的 socket 號碼
+;回傳 rax  0 成功 / < 0 錯誤（-errno）；client 不檢查
