@@ -311,22 +311,26 @@ def test_upstream_connect_timeout_is_err_3(relay):
         assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 3
 
 
-@pytest.mark.parametrize("raw", [
-    frame(REQUEST, b"x" * 40),          # a valid request, one byte at a time
-    b"\x09" + bytes(7) + b"x" * 40,     # rejected header, then the drain
+@pytest.mark.parametrize("header,rejected", [
+    (frame(REQUEST, length=40), False),    # trickle the payload of a valid request
+    (b"\x09" + bytes(7), True),            # trickle into the drain after ERR 1
 ])
-def test_trickling_client_is_cut_at_the_total_deadline(relay, raw):
+def test_trickling_client_is_cut_at_the_total_deadline(relay, header, rejected):
     port, _, _ = relay(http_reply("ok"), binary="relay-fast")
 
     def trickle(c):  # one byte every 0.3 s, never gives up by itself
-        for byte in raw:
+        for _ in range(40):
             try:
-                c.send(bytes([byte]))
+                c.send(b"x")
             except OSError:
                 return
             time.sleep(0.3)
 
     with socket.create_connection(("127.0.0.1", port), timeout=5) as slow:
+        slow.sendall(header)
+        if rejected:
+            reply = read_all(slow)  # ERR, then the relay half-closes and drains
+            assert reply[1] == ERR and reply[9] == 1
         threading.Thread(target=trickle, args=(slow,), daemon=True).start()
         start = time.monotonic()
         assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"ok")  # waits its turn
