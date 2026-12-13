@@ -23,3 +23,9 @@ The header field that says what the frame is: REQUEST, RESPONSE, or ERR.
 
 **flag**
 One bit in the header's flags byte: ACK, MORE, FIN, or PING.
+
+**turn**
+One message of the conversation, with its role: what the user typed, or what the model answered.
+
+**history**
+The earlier turns that the client keeps and sends with each new line. See ADR 0005.

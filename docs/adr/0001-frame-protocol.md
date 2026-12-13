@@ -28,7 +28,7 @@ On x86-64 the length is stored in network order, so the code converts it with `b
 
 | Value | Name | Direction | Payload |
 |---|---|---|---|
-| 1 | REQUEST | client to relay | UTF-8 text of the user's line |
+| 1 | REQUEST | client to relay | Conversation records, see [ADR 0005](0005-conversation-history.md) |
 | 2 | RESPONSE | relay to client | UTF-8 text of the reply |
 | 3 | ERR | relay to client | 2-byte big-endian error code, then UTF-8 message |
 
@@ -73,5 +73,5 @@ The client opens a connection, sends one REQUEST, and reads one RESPONSE or one 
 
 - A fixed 8-byte header keeps parsing to a few loads and compares.
 - The size limit bounds every buffer in the relay and the client.
-- The relay accepts no concurrent clients and no multi-turn state. Both need a new decision.
+- The relay accepts no concurrent clients, which needs a new decision. Multi-turn state lives in the client ([ADR 0005](0005-conversation-history.md)).
 - Fragmentation with MORE exists in the format, but the chat client and relay do not need it for one request and one reply.

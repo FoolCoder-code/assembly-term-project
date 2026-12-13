@@ -15,7 +15,7 @@ The relay makes one plain HTTP call per request.
 - **Streaming:** off. The request body sets `"stream": false`.
 - **Headers:** every request sends `Host`, `Content-Type: application/json` and `Content-Length`.
 - **Content-Length:** counts UTF-8 bytes, not characters.
-- **Body:** the user's line goes into a single user message. The line is JSON-escaped first: `"`, `\`, newlines and other control characters.
+- **Body:** each turn of the request becomes one message with its role ([ADR 0005](0005-conversation-history.md)). Each text is JSON-escaped first: `"`, `\`, newlines and other control characters.
 - **Status:** the relay accepts only status 200. Any other status becomes ERR code 4.
 - **Reply:** the relay finds the reply text in the response `content` field and unescapes it, including `\uXXXX` and surrogate pairs, into UTF-8.
 - **Usage:** if the reply has a `usage` object, the relay appends a line `[tokens: prompt P, completion C, total T]` to the reply text. It leaves the line out when `usage` is missing or the line does not fit in one frame. A client that stores history must remove the line.

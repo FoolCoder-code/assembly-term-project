@@ -36,4 +36,4 @@ Build two NASM programs that share one transport layer.
 - The hop from relay to llama-swap is plain HTTP on the same machine.
 - The relay has no authentication. It must bind only to an address the operator chooses, and Tailscale access rules limit who can reach it.
 - The relay serves one connection at a time and keeps no state between requests.
-- The project covers a single turn: one line in, one reply out. History, sessions, streaming, TLS, DNS and concurrency are out of scope.
+- The client holds the conversation history ([ADR 0005](0005-conversation-history.md)). Sessions, streaming, TLS, DNS and concurrency are out of scope.

@@ -1,6 +1,6 @@
 # 0005: Conversation history
 
-Status: proposed
+Status: accepted. The code still sends one line until the protocol change is built.
 
 ## Context
 
@@ -25,7 +25,7 @@ Three facts constrain it:
 | History is lost when | the client exits | the connection closes or the relay restarts | the relay restarts |
 | Client work | Store turns, build records, strip the usage line | Loop on one connection | Keep and send an id |
 
-## Proposed decision
+## Decision
 
 **A: the client holds the history.** It is the only option that does not depend on fork and does not undo the relay's time limits.
 

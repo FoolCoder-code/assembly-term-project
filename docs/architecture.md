@@ -2,7 +2,7 @@
 
 A terminal client talks to a relay through a custom frame protocol. The relay calls llama-swap over HTTP and returns the reply. Both programs are written in x86-64 NASM with raw syscalls.
 
-The decisions behind this design are in [ADR 0001](adr/0001-frame-protocol.md), [ADR 0002](adr/0002-client-and-relay.md) and [ADR 0003](adr/0003-relay-to-llama-swap.md).
+The decisions behind this design are in [ADR 0001](adr/0001-frame-protocol.md), [ADR 0002](adr/0002-client-and-relay.md), [ADR 0003](adr/0003-relay-to-llama-swap.md), [ADR 0004](adr/0004-relay-timeouts.md) and [ADR 0005](adr/0005-conversation-history.md).
 
 ## Components
 
@@ -34,7 +34,7 @@ sequenceDiagram
     participant L as llama-swap
 
     U->>C: one line of text
-    C->>R: REQUEST frame
+    C->>R: REQUEST frame (history and new line)
     R->>R: JSON-escape, build HTTP request
     R->>L: POST /v1/chat/completions (stream false)
     L-->>R: HTTP response, then close
@@ -69,4 +69,4 @@ Every length field that arrives over the network is checked before it is used. T
 
 ## Out of scope
 
-History, sessions, streaming, TLS, DNS and concurrency.
+Sessions, streaming, TLS, DNS and concurrency.
