@@ -556,3 +556,23 @@ def test_no_zombies_after_many_connections(relay):
     for _ in range(50):
         assert exchange(port, ask()) == (RESPONSE, b"ok")
     wait_for_children(p, 0)  # without another connection to wake the relay
+
+
+def test_connections_over_the_child_limit_wait(relay):
+    port, _, p = relay(http_reply("ok"))
+    wait_for_children(p, 0)  # the readiness probe's child is gone
+    silent = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(8)]
+    wait_for_children(p, 8)
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as ninth:
+        ninth.sendall(ask())
+        ninth.settimeout(0.5)
+        with pytest.raises(TimeoutError):
+            ninth.recv(100)
+        assert len(children(p)) == 8
+        silent.pop().close()  # one child exits, so there is room
+        ninth.settimeout(5)
+        assert read_all(ninth).endswith(b"ok")
+    for c in silent:
+        c.close()
+    wait_for_children(p, 0)
+    assert exchange(port, ask()) == (RESPONSE, b"ok")
