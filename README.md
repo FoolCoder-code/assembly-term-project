@@ -1,5 +1,7 @@
 # assembly-term-project
 
+English | [繁體中文](README.zh-TW.md)
+
 A school term project: a terminal chat client and a relay, both written in x86-64 NASM with raw Linux syscalls and no libc. The client sends each line to the relay. The relay asks a llama-swap service for a reply and sends it back.
 
 ## Requirements
