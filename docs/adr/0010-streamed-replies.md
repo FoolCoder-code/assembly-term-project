@@ -27,5 +27,5 @@ A capture from the home server, `tests/fixtures/llama_stream.http`, shows the fo
 ## Consequences
 
 - An old client prints only the first piece from a streaming relay. A new client also works with an old relay. Update the clients first and restart the relay last.
-- The relay no longer needs a 1 MiB reply buffer for a whole response.
+- The relay holds one line of the response at a time, not the whole response. The 1 MiB buffer now limits the length of a line.
 - A UTF-8 character can be split between two frames in general, so the client holds back an unfinished one before it prints.
