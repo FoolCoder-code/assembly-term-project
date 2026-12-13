@@ -4,6 +4,7 @@
 ; http_build_chat_body(dst, cap, model, model_len, text, text_len)  -> bytes written (text is JSON-escaped)
 ; http_read_reply(fd, buf, cap)                                      -> bytes read until EOF
 ; http_extract_content(src, len, dst, cap)                           -> bytes of unescaped "content"
+; http_format_usage(src, len, dst, cap)                              -> bytes of the usage line, 0 if none or no room
 default rel
 
 extern json_escape
@@ -14,6 +15,7 @@ global http_build_request:function
 global http_build_chat_body:function
 global http_read_reply:function
 global http_extract_content:function
+global http_format_usage:function
 
 section .data
 req_head:       db "POST /v1/chat/completions HTTP/1.0", 13, 10, "Host: "
@@ -30,6 +32,20 @@ chat_post:      db '"}]}'
 chat_post_len   equ $ - chat_post
 content_key:    db '"content":'
 content_key_len equ $ - content_key
+usage_key:      db '"usage":'
+usage_key_len   equ $ - usage_key
+prompt_key:     db '"prompt_tokens":'
+prompt_key_len  equ $ - prompt_key
+compl_key:      db '"completion_tokens":'
+compl_key_len   equ $ - compl_key
+total_key:      db '"total_tokens":'
+total_key_len   equ $ - total_key
+prompt_label:   db 10, "[tokens: prompt "
+prompt_label_len equ $ - prompt_label
+compl_label:    db ", completion "
+compl_label_len equ $ - compl_label
+total_label:    db ", total "
+total_label_len equ $ - total_label
 
 section .text
 
@@ -344,6 +360,127 @@ http_extract_content:
     pop r13
     pop r12
     pop rbx
+    ret
+
+; http_format_usage: rdi=src rsi=len rdx=dst rcx=cap
+; Writes "\n[tokens: prompt P, completion C, total T]" from the reply's usage object.
+; A raw "usage": can only be a key: inside a string its quotes would be escaped.
+%macro USAGE_FIELD 2            ; %1 = label, %2 = key
+    lea rsi, [%1]
+    mov edx, %1_len
+    call put_bytes
+    test rax, rax
+    js .none
+    mov rsi, rbp                ; search from the start of the usage object
+    lea r10, [%2]
+    mov r9d, %2_len
+    call find_after
+    test rax, rax
+    jz .none
+    call put_digits
+    test rax, rax
+    js .none
+%endmacro
+
+http_format_usage:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+
+    lea r14, [rdi + rsi]        ; end of the reply
+    mov rbx, rdx                ; output cursor
+    mov r12, rdx                ; output start
+    lea r13, [rdx + rcx]        ; output end
+
+    mov rsi, rdi
+    lea r10, [usage_key]
+    mov r9d, usage_key_len
+    call find_after
+    test rax, rax
+    jz .none
+    call skip_spaces
+    cmp rax, r14
+    jae .none
+    cmp byte [rax], '{'         ; "usage": null has no numbers
+    jne .none
+    mov rbp, rax
+
+    USAGE_FIELD prompt_label, prompt_key
+    USAGE_FIELD compl_label, compl_key
+    USAGE_FIELD total_label, total_key
+
+    cmp rbx, r13
+    jae .none
+    mov byte [rbx], ']'
+    inc rbx
+    mov rax, rbx
+    sub rax, r12
+    jmp .out
+.none:
+    xor eax, eax
+.out:
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; find_after: first r10/r9 key at or after rsi, before r14 -> pointer just past it, or 0
+find_after:
+    lea rax, [rsi + r9]
+    cmp rax, r14
+    ja .fa_none
+    push rsi
+    mov rdi, r10
+    mov rcx, r9
+    call mem_eq
+    pop rsi
+    test eax, eax
+    jnz .fa_found
+    inc rsi
+    jmp find_after
+.fa_found:
+    lea rax, [rsi + r9]
+    ret
+.fa_none:
+    xor eax, eax
+    ret
+
+; skip_spaces: rax -> rax at the first byte that is not a space, or r14
+skip_spaces:
+    cmp rax, r14
+    jae .ss_done
+    cmp byte [rax], ' '
+    jne .ss_done
+    inc rax
+    jmp skip_spaces
+.ss_done:
+    ret
+
+; put_digits: copy the number at rax (after spaces) to the cursor. Returns 0, or -1 if none or no room.
+put_digits:
+    call skip_spaces
+    mov rsi, rax
+    xor edx, edx                ; digit count
+.pd_count:
+    lea rax, [rsi + rdx]
+    cmp rax, r14
+    jae .pd_copy
+    movzx eax, byte [rax]
+    sub eax, '0'
+    cmp eax, 9
+    ja .pd_copy
+    inc rdx
+    jmp .pd_count
+.pd_copy:
+    test rdx, rdx
+    jz .pd_none
+    jmp put_bytes               ; tail call: returns 0 or -2
+.pd_none:
+    mov rax, -1
     ret
 
 ; mem_eq: rsi, rdi, rcx -> eax = 1 if the rcx bytes are equal, else 0
