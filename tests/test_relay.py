@@ -143,6 +143,16 @@ def frame(type_, payload=b"", flags=0, length=None):
     return struct.pack(">BBBBI", 1, type_, flags, 0, n) + payload
 
 
+def history(*turns):
+    """An ADR 0005 payload from (role, text) pairs; role 1 is user, 2 is assistant."""
+    return b"\x00" + b"".join(bytes([role]) + struct.pack(">I", len(text)) + text
+                              for role, text in turns)
+
+
+def ask(line=b"hi", flags=0):
+    return frame(REQUEST, history((1, line)), flags=flags)
+
+
 def read_all(c):
     data = b""
     while chunk := c.recv(65536):
@@ -171,7 +181,7 @@ def err_code(reply):
 def test_reply_round_trip(relay):
     port, llama, _ = relay(http_reply("你好 \"there\"\n"))
     line = "嗨 \"quoted\" \\ back"
-    assert exchange(port, frame(REQUEST, line.encode())) == (RESPONSE, "你好 \"there\"\n".encode())
+    assert exchange(port, ask(line.encode())) == (RESPONSE, "你好 \"there\"\n".encode())
     head, _, body = llama.requests[-1].partition(b"\r\n\r\n")
     assert head.startswith(b"POST /v1/chat/completions HTTP/1.0\r\n")
     assert f"Host: 127.0.0.1:{llama.port}".encode() in head
@@ -182,60 +192,96 @@ def test_reply_round_trip(relay):
     assert sent["messages"] == [{"role": "user", "content": line}]
 
 
-def test_largest_request_payload(relay):
+def test_largest_line(relay):
     port, llama, _ = relay(http_reply("ok"))
-    line = b"\x01" * 65536  # worst case for escaping
-    assert exchange(port, frame(REQUEST, line)) == (RESPONSE, b"ok")
+    line = b"\x01" * (65536 - 6)  # escapes to six bytes each
+    assert exchange(port, ask(line)) == (RESPONSE, b"ok")
     body = llama.requests[-1].partition(b"\r\n\r\n")[2]
     assert json.loads(body)["messages"][0]["content"] == line.decode()
+
+
+def test_largest_number_of_turns(relay):
+    port, llama, _ = relay(http_reply("ok"))
+    payload = history(*[(2, b"")] * 13106, (1, b""))  # the most JSON per payload byte
+    assert len(payload) == 65536
+    assert exchange(port, frame(REQUEST, payload)) == (RESPONSE, b"ok")
+    body = llama.requests[-1].partition(b"\r\n\r\n")[2]
+    assert len(json.loads(body)["messages"]) == 13107
+
+
+def test_every_turn_reaches_the_model(relay):
+    port, llama, _ = relay(http_reply("小明"))
+    turns = [(1, "我叫小明".encode()), (2, b"ok"), (1, "我叫什麼？".encode())]
+    assert exchange(port, frame(REQUEST, history(*turns))) == (RESPONSE, "小明".encode())
+    body = llama.requests[-1].partition(b"\r\n\r\n")[2]
+    assert [(m["role"], m["content"]) for m in json.loads(body)["messages"]] == \
+        [("user", "我叫小明"), ("assistant", "ok"), ("user", "我叫什麼？")]
+
+
+@pytest.mark.parametrize("payload", [
+    b"hi",                                  # the old plain-line format
+    b"",
+    b"\x00",                                # no turns
+    history((2, b"a")),                     # the last turn is not the user's
+    history((1, b"a"), (2, b"b")),
+    history((3, b"a")),                     # unknown role
+    history((1, b"a"))[:-1],                # a length that runs past the payload
+    history((1, b"a")) + b"x",
+], ids=["plain-line", "empty", "no-turns", "assistant-only", "assistant-last",
+        "role-3", "cut-off", "junk-after"])
+def test_bad_history_is_err_1(relay, payload):
+    port, llama, _ = relay(http_reply("ok"))
+    assert err_code(exchange(port, frame(REQUEST, payload))) == 1
+    assert llama.requests == []
+    assert exchange(port, ask()) == (RESPONSE, b"ok")
 
 
 def test_serves_clients_one_after_another(relay):
     port, _, _ = relay(http_reply("ok"))
     for _ in range(3):
-        assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"ok")
+        assert exchange(port, ask()) == (RESPONSE, b"ok")
 
 
 def test_non_200_is_err_4(relay):
     port, _, _ = relay(http_reply("no", status=b"500 Internal Server Error"))
-    assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 4
+    assert err_code(exchange(port, ask())) == 4
 
 
 @pytest.mark.parametrize("reply", [b"", b"HTTP/1.1 200 OK\r\n\r\n{}"])
 def test_malformed_upstream_reply_is_err_4(relay, reply):
     port, _, _ = relay(reply)
-    assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 4
+    assert err_code(exchange(port, ask())) == 4
 
 
 def test_refused_upstream_is_err_3(relay):
     port, _, _ = relay(upstream_port=free_port())
-    assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 3
+    assert err_code(exchange(port, ask())) == 3
 
 
 def test_upstream_reply_over_buffer_is_err_5(relay):
     port, _, _ = relay(http_reply("x" * (1 << 20)))
-    assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 5
+    assert err_code(exchange(port, ask())) == 5
 
 
 def test_content_over_frame_limit_is_err_5(relay):
     port, _, _ = relay(http_reply("x" * 65537))
-    assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 5
+    assert err_code(exchange(port, ask())) == 5
 
 
 def test_content_at_frame_limit_is_sent(relay):
     port, _, _ = relay(http_reply("x" * 65536))
-    assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"x" * 65536)
+    assert exchange(port, ask()) == (RESPONSE, b"x" * 65536)
 
 
 @pytest.mark.parametrize("raw", [
     b"\x09\x01\x00\x00\x00\x00\x00\x00",        # wrong version
     frame(RESPONSE, b"hi"),                     # only REQUEST is accepted
-    frame(REQUEST, b"hi", flags=0x02),          # MORE: the relay does not join frames
+    ask(flags=0x02),                            # MORE: the relay does not join frames
 ])
 def test_bad_header_is_err_1(relay, raw):
     port, _, _ = relay(http_reply("ok"))
     assert err_code(exchange(port, raw)) == 1
-    assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"ok")
+    assert exchange(port, ask()) == (RESPONSE, b"ok")
 
 
 def test_over_length_is_err_2_without_waiting_for_the_payload(relay):
@@ -251,7 +297,7 @@ def test_client_that_gives_up_early(relay, raw):
     port, _, p = relay(http_reply("ok"))
     with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
         c.sendall(raw)
-    assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"ok")
+    assert exchange(port, ask()) == (RESPONSE, b"ok")
     assert p.poll() is None
 
 
@@ -259,14 +305,14 @@ def test_client_that_disconnects_mid_reply(relay):
     gate = threading.Semaphore(0)
     port, llama, p = relay(http_reply("x" * 65536), gate=gate)
     c = socket.create_connection(("127.0.0.1", port), timeout=5)
-    c.sendall(frame(REQUEST, b"hi"))
+    c.sendall(ask())
     deadline = time.time() + 5
     while not llama.requests:  # the relay has read the frame and called upstream
         assert time.time() < deadline
         time.sleep(0.01)
     c.close()  # the header write then draws an RST, and the payload write hits EPIPE
     gate.release(2)
-    assert exchange(port, frame(REQUEST, b"hi"))[0] == RESPONSE
+    assert exchange(port, ask())[0] == RESPONSE
     assert p.poll() is None
 
 
@@ -277,12 +323,12 @@ def test_silent_client_is_dropped_and_the_next_one_is_served(relay):
     with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
         c.sendall(b"\x01\x01\x00\x00")  # half a header, then silence
         assert c.recv(100) == b""  # closed without a reply
-    assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"ok")
+    assert exchange(port, ask()) == (RESPONSE, b"ok")
 
 
 def test_silent_upstream_is_err_6(relay):
     port, _, _ = relay(http_reply("ok"), gate=threading.Semaphore(0), binary="relay-fast")
-    assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 6
+    assert err_code(exchange(port, ask())) == 6
 
 
 def test_upstream_that_stalls_mid_reply_is_err_6(relay):
@@ -299,7 +345,7 @@ def test_upstream_that_stalls_mid_reply_is_err_6(relay):
 
         threading.Thread(target=serve, daemon=True).start()
         port, _, _ = relay(upstream_port=s.getsockname()[1], binary="relay-fast")
-        assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 6
+        assert err_code(exchange(port, ask())) == 6
 
 
 def test_upstream_connect_timeout_is_err_3(relay):
@@ -308,7 +354,7 @@ def test_upstream_connect_timeout_is_err_3(relay):
         s.listen(0)
         filler.connect(s.getsockname())
         port, _, _ = relay(upstream_port=s.getsockname()[1], binary="relay-fast")
-        assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 3
+        assert err_code(exchange(port, ask())) == 3
 
 
 @pytest.mark.parametrize("header,rejected", [
@@ -333,7 +379,7 @@ def test_trickling_client_is_cut_at_the_total_deadline(relay, header, rejected):
             assert reply[1] == ERR and reply[9] == 1
         threading.Thread(target=trickle, args=(slow,), daemon=True).start()
         start = time.monotonic()
-        assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"ok")  # waits its turn
+        assert exchange(port, ask()) == (RESPONSE, b"ok")  # waits its turn
         assert time.monotonic() - start < 4
 
 
@@ -367,14 +413,14 @@ def test_replays_captured_llama_reply_with_usage(relay):
             + "\n[tokens: prompt {prompt_tokens}, completion {completion_tokens},"
               " total {total_tokens}]".format(**usage))
     port, _, _ = relay(raw)
-    assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, want.encode())
+    assert exchange(port, ask()) == (RESPONSE, want.encode())
 
 
 def test_usage_that_does_not_fit_in_the_frame_is_left_out(relay):
     body = json.dumps({"choices": [{"message": {"content": "x" * 65530}}],
                        "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}})
     port, _, _ = relay(b"HTTP/1.0 200 OK\r\n\r\n" + body.encode())
-    assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"x" * 65530)
+    assert exchange(port, ask()) == (RESPONSE, b"x" * 65530)
 
 
 # --- the chat client against the real relay ---

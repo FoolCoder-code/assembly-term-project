@@ -99,6 +99,14 @@ def make_err(code, message):
     return make_frame(ERR, 0, struct.pack(">H", code) + message)
 
 
+def one_turn(line):
+    """ADR 0005 payload：0x00，然後一筆 user 紀錄（role 1、4 bytes big-endian 長度、內容）。"""
+    return b"\x00\x01" + struct.pack(">I", len(line)) + line
+
+
+MAX_LINE = FRAME_MAX - 6                       # 扣掉 marker 和紀錄的 header
+
+
 def recv_exactly(sock, n):
     data = b""
     while len(data) < n:
@@ -194,8 +202,8 @@ def test_sends_one_request_frame(relay_factory):
     r = run_client(relay.addr, stdin=b"hi\n")
     relay.thread.join(5)
     assert r.returncode == EXIT_OK
-    assert relay.header == bytes([1, REQUEST, 0, 0, 0, 0, 0, 2])   # type 1、flags 0（ADR 0001）
-    assert relay.payload == b"hi"                                   # '\n' 不送出
+    assert relay.header == bytes([1, REQUEST, 0, 0, 0, 0, 0, 8])   # type 1、flags 0（ADR 0001）
+    assert relay.payload == one_turn(b"hi")                         # '\n' 不送出
 
 
 def test_prints_response_with_newline(relay_factory):
@@ -211,7 +219,7 @@ def test_only_first_line_is_sent(relay_factory):
     r = run_client(relay.addr, stdin=b"first\nsecond\n")
     relay.thread.join(5)
     assert r.returncode == EXIT_OK
-    assert relay.payload == b"first"
+    assert relay.payload == one_turn(b"first")
 
 
 def test_line_without_newline_is_sent(relay_factory):
@@ -219,7 +227,7 @@ def test_line_without_newline_is_sent(relay_factory):
     r = run_client(relay.addr, stdin=b"no newline")                # 直接 EOF
     relay.thread.join(5)
     assert r.returncode == EXIT_OK
-    assert relay.payload == b"no newline"
+    assert relay.payload == one_turn(b"no newline")
 
 
 @pytest.mark.parametrize("stdin", [b"\n", b""], ids=["empty-line", "eof"])
@@ -228,8 +236,7 @@ def test_empty_line_sends_empty_payload(relay_factory, stdin):
     r = run_client(relay.addr, stdin=stdin)
     relay.thread.join(5)
     assert r.returncode == EXIT_OK
-    assert relay.header[4:8] == bytes(4)
-    assert relay.payload == b""
+    assert relay.payload == one_turn(b"")
 
 
 def test_empty_response_prints_only_newline(relay_factory):
@@ -255,8 +262,7 @@ def test_chinese_input_is_sent_unchanged(relay_factory):
     r = run_client(relay.addr, stdin=line + b"\n")
     relay.thread.join(5)
     assert r.returncode == EXIT_OK
-    assert relay.header[4:8] == len(line).to_bytes(4, "big")      # 長度是 UTF-8 bytes，不是字數
-    assert relay.payload == line
+    assert relay.payload == one_turn(line)                        # 長度是 UTF-8 bytes，不是字數
 
 
 def test_chinese_reply_is_printed_unchanged(relay_factory):
@@ -270,16 +276,17 @@ def test_chinese_reply_is_printed_unchanged(relay_factory):
 # --- 邊界值：這一行的長度 ---
 
 def test_max_line(relay_factory):
-    line = b"x" * FRAME_MAX
+    line = b"x" * MAX_LINE
     relay = relay_factory(reply=make_frame(RESPONSE, 0, b"ok"))
     r = run_client(relay.addr, stdin=line + b"\n")
     relay.thread.join(5)
     assert r.returncode == EXIT_OK
-    assert relay.payload == line
+    assert relay.payload == one_turn(line)
 
 
-@pytest.mark.parametrize("stdin", [b"x" * (FRAME_MAX + 1), b"x" * (FRAME_MAX + 1) + b"\n"],
-                         ids=["eof", "newline"])
+@pytest.mark.parametrize("stdin", [b"x" * (MAX_LINE + 1), b"x" * (MAX_LINE + 1) + b"\n",
+                                   b"x" * (FRAME_MAX + 1)],
+                         ids=["eof", "newline", "over-the-read-buffer"])
 def test_line_too_long_sends_nothing(relay_factory, stdin):
     relay = relay_factory(reply=make_frame(RESPONSE, 0, b"ok"))
     r = run_client(relay.addr, stdin=stdin)
