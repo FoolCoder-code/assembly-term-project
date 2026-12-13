@@ -76,6 +76,10 @@ msg_bad_reply:      db "bad reply from relay", 10
 msg_bad_reply_len   equ $ - msg_bad_reply
 msg_relay_err:      db "relay error "      ; 後面接錯誤碼，所以沒有換行
 msg_relay_err_len   equ $ - msg_relay_err
+cmd_clear:          db "/clear"
+cmd_clear_len       equ $ - cmd_clear
+msg_cleared:        db "history cleared", 10
+msg_cleared_len     equ $ - msg_cleared
 msg_dropped:        db "history full: dropped the oldest turns", 10
 msg_dropped_len     equ $ - msg_dropped
 usage_head:         db "[tokens: "        ; relay 加在回覆最後一行（ADR 0003）
@@ -357,6 +361,23 @@ _start:
     cmp rax , LINE_MAX
     ja .too_long                ; 歷史全丟掉也放不下
     mov r15 , rax               ; r15 = 這一行的長度
+
+    ; ---- 3.3 指令：整行剛好是 /clear 就清空歷史，不送出 ----
+    cmp r15 , cmd_clear_len
+    jne .not_command
+    lea rsi , [buf]
+    lea rdi , [cmd_clear]
+    mov ecx , cmd_clear_len
+    repe cmpsb
+    jne .not_command
+    lea rdi , [hist]
+    mov esi , HIST_CAP
+    call history_init wrt ..plt
+    mov r13 , rax
+    lea rsi , [msg_cleared]
+    mov edx , msg_cleared_len
+    jmp .skip                   ; 印提示，讀下一行
+.not_command:
 
     ; ---- 3.5 放不下就丟最舊的一輪（問和答兩筆），再把這一行接上去 ----
     xor r12d , r12d             ; 有沒有丟過
