@@ -59,7 +59,8 @@ Every length field that arrives over the network is checked before it is used. T
 
 | Module | Used by | Purpose |
 |---|---|---|
-| tcp | client, relay | Sockets: connect, send all bytes, receive, close |
+| tcp | client, relay | Sockets: connect, listen, accept, send all bytes, receive, close |
+| addr | client, relay | Parse `IP:port` |
 | frame | client, relay | Pack and parse headers, read a complete frame |
 | json | relay | Escape text, unescape JSON strings to UTF-8 |
 | http | relay | Build the request, read the response, extract `content` |

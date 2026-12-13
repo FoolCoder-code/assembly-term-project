@@ -1,0 +1,300 @@
+; Relay: one REQUEST frame in, one call to llama-swap, one RESPONSE or ERR frame out.
+; Usage: relay BIND_IP:PORT UPSTREAM_IP:PORT MODEL
+; Exit: 1 if it cannot listen or accept, 2 on a usage error. Otherwise it serves until killed.
+; Serves one connection at a time. Protocol: ADR 0001. Upstream call: ADR 0003.
+default rel
+
+extern parse_addr
+extern tcp_listen
+extern tcp_accept
+extern tcp_connect
+extern tcp_close
+extern send_all
+extern recv_some
+extern frame_read
+extern frame_write
+extern http_build_chat_body
+extern http_build_request
+extern http_read_reply
+extern http_extract_content
+
+global _start
+
+FRAME_MAX   equ 65536
+MODEL_MAX   equ 256
+BODY_CAP    equ 6 * (FRAME_MAX + MODEL_MAX) + 4096   ; worst case: every byte becomes \u00XX
+REQ_CAP     equ BODY_CAP + 4096                      ; plus the HTTP headers
+REPLY_CAP   equ 1 << 20
+
+TYPE_REQUEST  equ 1
+TYPE_RESPONSE equ 2
+TYPE_ERR      equ 3
+FLAG_MORE     equ 0x02
+
+ERR_HEADER    equ 1
+ERR_TOO_LARGE equ 2
+ERR_CONNECT   equ 3
+ERR_UPSTREAM  equ 4        ; also a 200 reply that cannot be parsed
+ERR_REPLY_BIG equ 5
+
+; %1 = label, %2 = code, %3 = message. An ERR payload is a big-endian code, then the text.
+%macro ERR_MSG 3
+%1: db 0, %2, %3
+%1_len equ $ - %1
+%endmacro
+
+section .rodata
+ERR_MSG err_header,   ERR_HEADER,    "malformed header"
+ERR_MSG err_large,    ERR_TOO_LARGE, "payload too large"
+ERR_MSG err_connect,  ERR_CONNECT,   "upstream connection failed"
+ERR_MSG err_status,   ERR_UPSTREAM,  "upstream status not 200"
+ERR_MSG err_bad,      ERR_UPSTREAM,  "bad upstream reply"
+ERR_MSG err_big,      ERR_REPLY_BIG, "upstream response too large"
+msg_usage:  db "usage: relay BIND_IP:PORT UPSTREAM_IP:PORT MODEL", 10
+msg_usage_len equ $ - msg_usage
+msg_listen: db "relay: cannot listen or accept", 10
+msg_listen_len equ $ - msg_listen
+
+section .bss
+bind_ip:    resd 1
+bind_port:  resw 1
+up_ip:      resd 1
+up_port:    resw 1
+up_host:    resq 1          ; the upstream argument, sent as the Host header
+up_host_len: resq 1
+model:      resq 1
+model_len:  resq 1
+rtype:      resb 1
+rflags:     resb 1
+request:    resb FRAME_MAX  ; payload from the client
+content:    resb FRAME_MAX  ; reply text to the client
+body:       resb BODY_CAP
+http_req:   resb REQ_CAP
+reply:      resb REPLY_CAP
+
+section .text
+
+_start:
+    cmp qword [rsp], 4
+    jne usage
+
+    mov rdi, [rsp + 16]
+    lea rsi, [bind_ip]
+    lea rdx, [bind_port]
+    call parse_addr
+    test rax, rax
+    js usage
+
+    mov rdi, [rsp + 24]
+    mov [up_host], rdi
+    lea rsi, [up_ip]
+    lea rdx, [up_port]
+    call parse_addr
+    test rax, rax
+    js usage
+    mov rdi, [up_host]
+    call strlen
+    mov [up_host_len], rax
+
+    mov rdi, [rsp + 32]
+    mov [model], rdi
+    call strlen
+    cmp rax, MODEL_MAX
+    ja usage
+    mov [model_len], rax
+
+    mov edi, [bind_ip]
+    movzx esi, word [bind_port]
+    call tcp_listen
+    test rax, rax
+    js listen_failed
+    mov rbx, rax                ; listening fd
+
+accept_loop:
+    mov rdi, rbx
+    call tcp_accept
+    test rax, rax
+    js listen_failed
+    mov r12, rax                ; client fd
+    mov rdi, rax
+    call serve
+    mov rdi, r12
+    call tcp_close
+    jmp accept_loop
+
+listen_failed:
+    lea rsi, [msg_listen]
+    mov edx, msg_listen_len
+    mov ebx, 1
+    jmp die
+usage:
+    lea rsi, [msg_usage]
+    mov edx, msg_usage_len
+    mov ebx, 2
+die:
+    mov eax, 1                  ; write(stderr)
+    mov edi, 2
+    syscall
+    mov eax, 60                 ; exit
+    mov edi, ebx
+    syscall
+
+; strlen: rdi=str -> rax
+strlen:
+    xor eax, eax
+.next:
+    cmp byte [rdi + rax], 0
+    je .done
+    inc rax
+    jmp .next
+.done:
+    ret
+
+; serve: rdi=client fd. Runs one exchange. The caller closes the fd.
+serve:
+    push rbx                    ; client fd
+    push r12                    ; request length, then upstream fd
+    push r13                    ; scratch length or result
+    mov rbx, rdi
+
+    lea rsi, [request]
+    lea rdx, [rtype]
+    lea rcx, [rflags]
+    call frame_read
+    cmp rax, -1
+    je .bad_header
+    cmp rax, -2
+    je .too_large
+    test rax, rax
+    js .done                    ; the client left: nobody to answer
+    mov r12, rax
+    cmp byte [rtype], TYPE_REQUEST
+    jne .bad_header
+    test byte [rflags], FLAG_MORE
+    jnz .bad_header             ; this relay does not join frames
+
+    lea rdi, [body]
+    mov esi, BODY_CAP
+    mov rdx, [model]
+    mov rcx, [model_len]
+    lea r8, [request]
+    mov r9, r12
+    call http_build_chat_body   ; cannot fail: BODY_CAP covers the worst case
+    test rax, rax
+    js .bad_reply
+
+    mov r9, rax                 ; body length
+    lea rdi, [http_req]
+    mov esi, REQ_CAP
+    mov rdx, [up_host]
+    mov rcx, [up_host_len]
+    lea r8, [body]
+    call http_build_request
+    test rax, rax
+    js .bad_reply
+    mov r13, rax                ; request length
+
+    mov edi, [up_ip]
+    movzx esi, word [up_port]
+    call tcp_connect
+    test rax, rax
+    js .no_upstream
+    mov r12, rax                ; upstream fd
+
+    mov rdi, r12
+    lea rsi, [http_req]
+    mov rdx, r13
+    call send_all
+    test rax, rax
+    js .read_done               ; rax < 0: handled as a socket error below
+
+    mov rdi, r12
+    lea rsi, [reply]
+    mov edx, REPLY_CAP
+    call http_read_reply        ; blocks while the model loads and writes
+.read_done:
+    mov r13, rax
+    mov rdi, r12
+    call tcp_close
+    cmp r13, -4                 ; reply larger than the buffer (-4 is never -EINTR: recv retries it)
+    je .reply_big
+    test r13, r13
+    js .no_upstream
+
+    lea rdi, [reply]
+    mov rsi, r13
+    lea rdx, [content]
+    mov ecx, FRAME_MAX
+    call http_extract_content
+    cmp rax, -3
+    je .bad_status
+    cmp rax, -2
+    je .reply_big
+    test rax, rax
+    js .bad_reply
+
+    mov r8, rax
+    mov rdi, rbx
+    mov esi, TYPE_RESPONSE
+    xor edx, edx
+    lea rcx, [content]
+    call frame_write            ; a client that left just makes this fail
+    jmp .done
+
+.bad_header:
+    lea rcx, [err_header]
+    mov r8d, err_header_len
+    jmp .reject
+.too_large:
+    lea rcx, [err_large]
+    mov r8d, err_large_len
+    jmp .reject
+.no_upstream:
+    lea rcx, [err_connect]
+    mov r8d, err_connect_len
+    jmp .send_err
+.bad_status:
+    lea rcx, [err_status]
+    mov r8d, err_status_len
+    jmp .send_err
+.bad_reply:
+    lea rcx, [err_bad]
+    mov r8d, err_bad_len
+    jmp .send_err
+.reply_big:
+    lea rcx, [err_big]
+    mov r8d, err_big_len
+.send_err:
+    mov rdi, rbx
+    mov esi, TYPE_ERR
+    xor edx, edx
+    call frame_write
+    jmp .done
+
+; The client may still be sending. Closing with unread data sends RST, which can
+; destroy the ERR frame, so half-close and drain first.
+; shortcut: a client that never closes holds the relay; E2 timeouts bound this.
+.reject:
+    mov rdi, rbx
+    mov esi, TYPE_ERR
+    xor edx, edx
+    call frame_write
+    mov eax, 48                 ; shutdown(fd, SHUT_WR)
+    mov rdi, rbx
+    mov esi, 1
+    syscall
+.drain:
+    mov rdi, rbx
+    lea rsi, [request]
+    mov edx, FRAME_MAX
+    call recv_some
+    test rax, rax
+    jg .drain
+
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+section .note.GNU-stack noalloc noexec nowrite progbits
