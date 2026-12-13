@@ -18,6 +18,27 @@ global _start               ; 程式進入點，ld 會找這個名字
 global parse_addr:function  ; 公開給 ctypes 測試用（build/libclient.so）
 
 
+; 寫一段固定文字：%1 = fd、%2 = 位址、%3 = 長度
+%macro PRINT 3
+    mov eax , SYS_WRITE
+    mov edi , %1
+    lea rsi , [%2]
+    mov edx , %3
+    syscall
+%endmacro
+
+; 這一行（buf，長度 r15）剛好是指令 %1 就跳到 %3
+%macro COMMAND 3
+    cmp r15 , %2
+    jne %%no
+    lea rsi , [buf]
+    lea rdi , [%1]
+    mov ecx , %2
+    repe cmpsb
+    je %3
+%%no:
+%endmacro
+
 ; 保存 callee-saved 暫存器。push 5 個，所以之後 call 別人時 stack 是對齊的
     %macro SAVE_REGS 0
         push rbx
@@ -83,6 +104,23 @@ msg_relay_err:      db "relay error "      ; 後面接錯誤碼，所以沒有�
 msg_relay_err_len   equ $ - msg_relay_err
 cmd_clear:          db "/clear"
 cmd_clear_len       equ $ - cmd_clear
+cmd_bye:            db "/bye"
+cmd_bye_len         equ $ - cmd_bye
+cmd_help:           db "/help"
+cmd_help_len        equ $ - cmd_help
+cmd_ask:            db "/?"
+cmd_ask_len         equ $ - cmd_ask
+msg_help:           db "Commands:", 10
+                    db "  /clear      Forget the conversation", 10
+                    db "  /bye        Exit (also Ctrl-D)", 10
+                    db "  /help, /?   Show this help", 10
+msg_help_len        equ $ - msg_help
+banner_pre:         db "Relay at "
+banner_pre_len      equ $ - banner_pre
+banner_post:        db 10, "Send a message (/? for help)", 10, 10
+banner_post_len     equ $ - banner_post
+prompt:             db ">>> "
+prompt_len          equ $ - prompt
 msg_cleared:        db "history cleared", 10
 msg_cleared_len     equ $ - msg_cleared
 msg_dropped:        db "history full: dropped the oldest turns", 10
@@ -102,6 +140,7 @@ ip:     resd 1              ; parse_addr 寫入的 IP（host 位元組序）
 port:   resw 1              ; parse_addr 寫入的 port
 soft:   resd 1              ; token 上限換算成 bytes
 out_tty: resb 1             ; stdout 是不是終端機
+chatting: resb 1            ; stdin 和 stdout 都是終端機：有橫幅和提示符號
 err_tty: resb 1             ; stderr 是不是終端機
 rtype:  resb 1              ; frame_read 寫入收到的 type
 rflags: resb 1              ; frame_read 寫入收到的 flags（用不到，但 frame_read 需要地方寫）
@@ -369,6 +408,25 @@ _start:
     mov edi , STDERR
     call term_is_tty wrt ..plt
     mov [err_tty] , al
+    mov edi , STDIN
+    call term_is_tty wrt ..plt
+    and al , [out_tty]
+    mov [chatting] , al
+    jz .banner_done
+    PRINT STDOUT, banner_pre, banner_pre_len
+    mov rsi , [rsp + 16]        ; argv[1]，解析過了
+    xor edx , edx
+.addr_len:
+    cmp byte [rsi+rdx] , 0
+    je .addr_done
+    inc edx
+    jmp .addr_len
+.addr_done:
+    mov eax , SYS_WRITE
+    mov edi , STDOUT
+    syscall
+    PRINT STDOUT, banner_post, banner_post_len
+.banner_done:
 
     lea rdi , [hist]
     mov esi , HIST_CAP
@@ -377,6 +435,10 @@ _start:
 
     ; ---- 3. 讀一行 ----
 .next_line:
+    cmp byte [chatting] , 0
+    je .read
+    PRINT STDOUT, prompt, prompt_len
+.read:
     lea rdi , [buf]
     mov rsi , BUF_SIZE          ; 65537：多 1 byte 給剛好 65536 bytes 那一行的 '\n'
     call read_line
@@ -390,22 +452,11 @@ _start:
     ja .too_long                ; 歷史全丟掉也放不下
     mov r15 , rax               ; r15 = 這一行的長度
 
-    ; ---- 3.3 指令：整行剛好是 /clear 就清空歷史，不送出 ----
-    cmp r15 , cmd_clear_len
-    jne .not_command
-    lea rsi , [buf]
-    lea rdi , [cmd_clear]
-    mov ecx , cmd_clear_len
-    repe cmpsb
-    jne .not_command
-    lea rdi , [hist]
-    mov esi , HIST_CAP
-    call history_init wrt ..plt
-    mov r13 , rax
-    lea rsi , [msg_cleared]
-    mov edx , msg_cleared_len
-    jmp .skip                   ; 印提示，讀下一行
-.not_command:
+    ; ---- 3.3 指令：整行剛好是指令才算，不送出 ----
+    COMMAND cmd_clear, cmd_clear_len, .clear
+    COMMAND cmd_bye, cmd_bye_len, .quit
+    COMMAND cmd_help, cmd_help_len, .help
+    COMMAND cmd_ask, cmd_ask_len, .help
 
     ; ---- 3.5 放不下就丟最舊的一輪（問和答兩筆），再把這一行接上去 ----
     xor r12d , r12d             ; 有沒有丟過
@@ -519,6 +570,21 @@ _start:
     mov edx , 1
     syscall
     ; shortcut: 跟 flags.asm 一樣，stdout 短寫不重試
+    cmp byte [chatting] , 0     ; 互動模式：回覆後空一行
+    je .next_line
+    PRINT STDOUT, nl, 1
+    jmp .next_line
+
+.clear:
+    lea rdi , [hist]
+    mov esi , HIST_CAP
+    call history_init wrt ..plt
+    mov r13 , rax
+    lea rsi , [msg_cleared]
+    mov edx , msg_cleared_len
+    jmp .skip                   ; 印提示，讀下一行
+.help:
+    PRINT STDOUT, msg_help, msg_help_len
     jmp .next_line
 
     ; ---- 10. ERR：印 "relay error 碼: 訊息" 到 stderr ----
@@ -594,7 +660,11 @@ _start:
     syscall                     ; syscall 只破壞 rax、rcx、r11，r14 還在
     mov edi , r14d              ; 結束碼
     jmp .exit
-.bye:
+.bye:                           ; EOF：互動模式先換行
+    cmp byte [chatting] , 0
+    je .quit
+    PRINT STDOUT, nl, 1
+.quit:
     mov edi , EXIT_OK
 .exit:                          ; edi = 結束碼
     mov eax , SYS_EXIT
