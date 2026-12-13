@@ -139,11 +139,25 @@ accept_loop:
     test rax, rax
     js listen_failed
     mov r12, rax                ; client fd
-    mov rdi, rax
+    mov eax, 57                 ; fork
+    syscall
+    test rax, rax
+    jz child
+    mov rdi, r12                ; parent: the child owns it now; on a failed fork, hang up
+    call tcp_close
+    jmp accept_loop
+
+; One connection per child (ADR 0007).
+child:
+    mov rdi, rbx
+    call tcp_close              ; the listening socket is the parent's
+    mov rdi, r12
     call serve
     mov rdi, r12
     call tcp_close
-    jmp accept_loop
+    mov eax, 60                 ; exit
+    xor edi, edi
+    syscall
 
 listen_failed:
     lea rsi, [msg_listen]

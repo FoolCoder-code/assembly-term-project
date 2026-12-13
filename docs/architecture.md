@@ -70,4 +70,4 @@ Every length field that arrives over the network is checked before it is used. T
 
 ## Out of scope
 
-Sessions, streaming, TLS, DNS and concurrency.
+Sessions, streaming, TLS and DNS.
