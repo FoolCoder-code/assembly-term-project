@@ -2,7 +2,7 @@
 
 A terminal client talks to a relay through a custom frame protocol. The relay calls llama-swap over HTTP and returns the reply. Both programs are written in x86-64 NASM with raw syscalls.
 
-The decisions behind this design are in [ADR 0001](adr/0001-frame-protocol.md), [ADR 0002](adr/0002-client-and-relay.md), [ADR 0003](adr/0003-relay-to-llama-swap.md), [ADR 0004](adr/0004-relay-timeouts.md), [ADR 0005](adr/0005-conversation-history.md), [ADR 0006](adr/0006-no-history-summary.md), [ADR 0007](adr/0007-relay-process-model.md), [ADR 0008](adr/0008-terminal-interface.md) and [ADR 0009](adr/0009-test-strategy.md).
+The decisions behind this design are in [ADR 0001](adr/0001-frame-protocol.md), [ADR 0002](adr/0002-client-and-relay.md), [ADR 0003](adr/0003-relay-to-llama-swap.md), [ADR 0004](adr/0004-relay-timeouts.md), [ADR 0005](adr/0005-conversation-history.md), [ADR 0006](adr/0006-no-history-summary.md), [ADR 0007](adr/0007-relay-process-model.md), [ADR 0008](adr/0008-terminal-interface.md), [ADR 0009](adr/0009-test-strategy.md) and [ADR 0010](adr/0010-streamed-replies.md).
 
 ## Components
 
