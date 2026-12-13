@@ -857,3 +857,35 @@ def test_pieces_over_the_frame_limit_are_a_bad_reply(relay_factory):
     relay = relay_factory([piece(b"x" * FRAME_MAX), piece(b"y"), last()])
     r = run_client(relay.addr, stdin=b"q\n")
     assert (r.stdout, r.stderr) == (b"x" * FRAME_MAX + b"\n", b"bad reply from relay\n")
+
+
+# --- Markdown（ADR 0008）：只有上色的終端機才轉 ---
+
+MARKDOWN = [piece(b"# Hi\n- **bo"), piece(b"ld**\n"), last(b"[tokens: prompt 1, completion 2, total 3]")]
+
+
+def test_markdown_is_rendered_on_a_color_terminal(relay_factory):
+    relay = relay_factory(MARKDOWN, reply_frame(b"ok"))
+    rc, screen, _, _ = run_tty([CLIENT_BIN, relay.addr], b"q\nnext\n", env={})
+    relay.thread.join(5)
+    assert rc == EXIT_OK
+    assert BOLD + b"Hi" + RESET + b"\n" + "• ".encode() + BOLD + b"bold" + RESET + b"\n" in screen
+    assert relay.payloads[1] == history((1, b"q"), (2, b"# Hi\n- **bold**\n"), (1, b"next"))
+
+
+@pytest.mark.parametrize("env", [{"NO_COLOR": "1"}], ids=["no-color"])
+def test_markdown_stays_as_typed_without_color(relay_factory, env):
+    relay = relay_factory(MARKDOWN)
+    screen = run_tty([CLIENT_BIN, relay.addr], b"q\n", env=env)[1]
+    assert b"# Hi\n- **bold**\n" in screen
+
+
+def test_markdown_stays_as_typed_in_a_pipe(relay_factory):
+    relay = relay_factory(MARKDOWN)
+    assert run_client(relay.addr, stdin=b"q\n").stdout.startswith(b"# Hi\n- **bold**\n")
+
+
+def test_an_open_marker_is_printed_before_an_error(relay_factory):
+    relay = relay_factory([piece(b"a **b"), make_err(4, b"bad upstream reply")])
+    screen = run_tty([CLIENT_BIN, relay.addr], b"q\n", tty=("stdout", "stderr"), env={})[1]
+    assert screen.index(b"**b") < screen.index(b"relay error 4")
