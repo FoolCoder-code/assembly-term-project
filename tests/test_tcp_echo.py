@@ -28,6 +28,10 @@ def lib(built):
     l.recv_some.restype = ctypes.c_long
     l.tcp_close.argtypes = [ctypes.c_long]
     l.tcp_close.restype = ctypes.c_long
+    l.tcp_set_timeouts.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_long]
+    l.tcp_set_timeouts.restype = ctypes.c_long
+    l.tcp_connect_timeout.argtypes = [ctypes.c_uint32, ctypes.c_uint16, ctypes.c_long]
+    l.tcp_connect_timeout.restype = ctypes.c_long
     return l
 
 
@@ -143,3 +147,65 @@ def test_send_to_closed_peer_returns_error_and_does_not_kill_us(lib, server):
         time.sleep(0.01)
     lib.tcp_close(fd)
     assert result in (-32, -104)                  # -EPIPE or -ECONNRESET; SIGPIPE would have killed pytest
+
+
+# --- timeouts ---
+
+EAGAIN, EBADF, EINPROGRESS = 11, 9, 115
+
+
+def timed(fn, *args):
+    start = time.monotonic()
+    rc = fn(*args)
+    return rc, time.monotonic() - start
+
+
+@pytest.fixture
+def connected(lib, server):
+    fd = lib.tcp_connect(LOCALHOST, port_of(server))
+    peer, _ = server.accept()
+    yield fd, peer
+    lib.tcp_close(fd)
+    peer.close()
+
+
+def test_recv_on_a_silent_peer_times_out(lib, connected):
+    fd, _ = connected
+    assert lib.tcp_set_timeouts(fd, 1, 1) == 0
+    buf = ctypes.create_string_buffer(8)
+    rc, took = timed(lib.recv_some, fd, buf, 8)
+    assert rc == -EAGAIN and 0.9 < took < 3
+
+
+def test_disconnect_is_not_a_timeout(lib, connected):
+    fd, peer = connected
+    assert lib.tcp_set_timeouts(fd, 1, 1) == 0
+    peer.close()
+    assert lib.recv_some(fd, ctypes.create_string_buffer(8), 8) == 0
+
+
+def test_send_to_a_peer_that_never_reads_times_out(lib, connected):
+    fd, _ = connected
+    assert lib.tcp_set_timeouts(fd, 1, 1) == 0
+    data = b"x" * (64 << 20)  # far more than the socket buffers hold
+    rc, took = timed(lib.send_all, fd, data, len(data))
+    assert rc == -EAGAIN and took < 10
+
+
+def test_set_timeouts_on_a_bad_fd(lib):
+    assert lib.tcp_set_timeouts(-1, 1, 1) == -EBADF
+
+
+def test_connect_timeout_still_connects(lib, server):
+    fd = lib.tcp_connect_timeout(LOCALHOST, port_of(server), 5)
+    assert fd >= 0
+    lib.tcp_close(fd)
+
+
+def test_connect_to_a_full_backlog_times_out(lib):
+    with socket.socket() as s, socket.socket() as filler:
+        s.bind(("127.0.0.1", 0))
+        s.listen(0)
+        filler.connect(s.getsockname())  # the accept queue is now full
+        rc, took = timed(lib.tcp_connect_timeout, LOCALHOST, port_of(s), 1)
+    assert rc == -EINPROGRESS and 0.9 < took < 3
