@@ -112,12 +112,12 @@ def http_reply(content, status=b"200 OK"):
 def relay():
     procs, fakes = [], []
 
-    def start(reply=None, upstream_port=None, model="test-model", gate=None):
+    def start(reply=None, upstream_port=None, model="test-model", gate=None, binary="relay"):
         if reply is not None:
             fakes.append(FakeLlama(reply, gate))
             upstream_port = fakes[-1].port
         port = free_port()
-        p = subprocess.Popen([str(BUILD / "relay"), f"127.0.0.1:{port}",
+        p = subprocess.Popen([str(BUILD / binary), f"127.0.0.1:{port}",
                               f"127.0.0.1:{upstream_port}", model])
         procs.append(p)
         deadline = time.time() + 5
@@ -268,6 +268,47 @@ def test_client_that_disconnects_mid_reply(relay):
     gate.release(2)
     assert exchange(port, frame(REQUEST, b"hi"))[0] == RESPONSE
     assert p.poll() is None
+
+
+# relay-fast is the relay assembled with every timeout set to 1 second.
+
+def test_silent_client_is_dropped_and_the_next_one_is_served(relay):
+    port, _, _ = relay(http_reply("ok"), binary="relay-fast")
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+        c.sendall(b"\x01\x01\x00\x00")  # half a header, then silence
+        assert c.recv(100) == b""  # closed without a reply
+    assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"ok")
+
+
+def test_silent_upstream_is_err_6(relay):
+    port, _, _ = relay(http_reply("ok"), gate=threading.Semaphore(0), binary="relay-fast")
+    assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 6
+
+
+def test_upstream_that_stalls_mid_reply_is_err_6(relay):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+
+        def serve():
+            c, _ = s.accept()
+            c.recv(65536)
+            c.sendall(b"HTTP/1.1 200 OK\r\n")
+            c.recv(1)  # hold the connection until the relay closes it
+            c.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        port, _, _ = relay(upstream_port=s.getsockname()[1], binary="relay-fast")
+        assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 6
+
+
+def test_upstream_connect_timeout_is_err_3(relay):
+    with socket.socket() as s, socket.socket() as filler:
+        s.bind(("127.0.0.1", 0))
+        s.listen(0)
+        filler.connect(s.getsockname())
+        port, _, _ = relay(upstream_port=s.getsockname()[1], binary="relay-fast")
+        assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 3
 
 
 @pytest.mark.parametrize("args", [
