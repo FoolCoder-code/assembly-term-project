@@ -109,3 +109,11 @@ echo "What is a syscall?" | build/client 127.0.0.1:9000
 | `docs/` | 架構說明和決策紀錄（decision record） |
 | `build/` | 建置產物（不提交） |
 | `Makefile` | 建置入口 |
+
+## AI 使用揭露
+
+本專案使用 AI 助理（Claude Code），範圍包括：
+
+- 所有文件編輯
+- 部分程式碼
+- 全部測試

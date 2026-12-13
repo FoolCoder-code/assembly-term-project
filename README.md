@@ -107,3 +107,11 @@ echo "What is a syscall?" | build/client 127.0.0.1:9000
 | `docs/` | Architecture notes and decision records |
 | `build/` | Build output (not committed) |
 | `Makefile` | Build entry point |
+
+## AI use disclosure
+
+This project used an AI assistant (Claude Code) for, among other things:
+
+- All documentation editing
+- Part of the source code
+- All tests
