@@ -32,6 +32,8 @@ def lib(built):
     l.tcp_set_timeouts.restype = ctypes.c_long
     l.tcp_connect_timeout.argtypes = [ctypes.c_uint32, ctypes.c_uint16, ctypes.c_long]
     l.tcp_connect_timeout.restype = ctypes.c_long
+    l.tcp_set_deadline.argtypes = [ctypes.c_long, ctypes.c_long]
+    l.tcp_set_deadline.restype = ctypes.c_long
     return l
 
 
@@ -209,3 +211,53 @@ def test_connect_to_a_full_backlog_times_out(lib):
         filler.connect(s.getsockname())  # the accept queue is now full
         rc, took = timed(lib.tcp_connect_timeout, LOCALHOST, port_of(s), 1)
     assert rc == -EINPROGRESS and 0.9 < took < 3
+
+
+# --- total deadline ---
+
+ETIMEDOUT = 110
+
+
+def trickle(sock, every=0.3, count=20):
+    def run():
+        for _ in range(count):
+            try:
+                sock.sendall(b"x")
+            except OSError:
+                return
+            time.sleep(every)
+    return run_in_thread(run)
+
+
+@pytest.fixture
+def deadline(lib):
+    yield lib.tcp_set_deadline
+    lib.tcp_set_deadline(-1, 0)  # the library is shared: clear it for later tests
+
+
+def test_deadline_cuts_off_a_trickling_peer(lib, connected, deadline):
+    fd, peer = connected
+    assert deadline(fd, 1) == 0
+    trickle(peer)
+    buf = ctypes.create_string_buffer(64)
+    start = time.monotonic()
+    while (rc := lib.recv_some(fd, buf, 64)) > 0:
+        assert time.monotonic() - start < 4
+    assert rc == -ETIMEDOUT and 0.9 < time.monotonic() - start < 2
+
+
+def test_deadline_applies_only_to_its_socket(lib, connected, deadline):
+    fd, peer = connected
+    assert deadline(fd + 1000, 1) == 0
+    time.sleep(1.1)
+    peer.sendall(b"ok")
+    assert lib.recv_some(fd, ctypes.create_string_buffer(8), 8) == 2
+
+
+def test_zero_seconds_clears_the_deadline(lib, connected, deadline):
+    fd, peer = connected
+    assert deadline(fd, 1) == 0
+    assert deadline(fd, 0) == 0
+    time.sleep(1.1)
+    peer.sendall(b"ok")
+    assert lib.recv_some(fd, ctypes.create_string_buffer(8), 8) == 2
