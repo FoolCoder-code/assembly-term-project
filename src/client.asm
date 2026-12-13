@@ -1,5 +1,6 @@
 ; 聊天 client：一行一輪，把對話紀錄用 REQUEST frame 送給 relay，印出回覆（ADR 0005）
-; 用法：build/client IP:PORT
+; 用法：build/client IP:PORT [MAX_TOKENS]
+; MAX_TOKENS：歷史的 token 上限。沒有 tokenizer，用 bytes 估計：3 bytes 算 1 token
 default rel
 
 ; ---- 其他檔案的函數（呼叫時要寫 call xxx wrt ..plt）----
@@ -43,6 +44,8 @@ NUM_SIZE    equ 5               ; fmt_uint 的 buffer：65535 最多 5 位數
 LINE_MAX    equ FRAME_MAX - 6   ; 扣掉 marker（1）和紀錄 header（5）
 HIST_CAP    equ 2 * FRAME_MAX + 5   ; 放得下一個滿的 REQUEST 再加一個滿的回覆
 RECORD_HDR  equ 5
+BYTES_PER_TOKEN equ 3
+TOKENS_MAX  equ 1000000
 
 ROLE_USER   equ 1               ; history 的角色（ADR 0005）
 ROLE_ASSISTANT equ 2
@@ -64,7 +67,7 @@ EXIT_USAGE  equ 2
 
 ; ---- 錯誤訊息（印到 stderr；10 是換行 '\n'）----
 section .data
-msg_usage:          db "usage: client IP:PORT", 10
+msg_usage:          db "usage: client IP:PORT [MAX_TOKENS]", 10
 msg_usage_len       equ $ - msg_usage
 msg_bad_addr:       db "bad address: use IP:PORT, e.g. 127.0.0.1:9000", 10
 msg_bad_addr_len    equ $ - msg_bad_addr
@@ -95,6 +98,7 @@ buf:    resb BUF_SIZE       ; 送和收共用：先放讀到的一行，送完�
 hist:   resb HIST_CAP       ; 對話紀錄，本身就是 REQUEST 的 payload（ADR 0005）
 ip:     resd 1              ; parse_addr 寫入的 IP（host 位元組序）
 port:   resw 1              ; parse_addr 寫入的 port
+soft:   resd 1              ; token 上限換算成 bytes
 rtype:  resb 1              ; frame_read 寫入收到的 type
 rflags: resb 1              ; frame_read 寫入收到的 flags（用不到，但 frame_read 需要地方寫）
 numbuf: resb NUM_SIZE       ; fmt_uint 把錯誤碼轉成文字寫在這裡
@@ -331,8 +335,21 @@ _start:
                             
                             
     ; ---- 1. 檢查參數數量 ----
-    cmp qword [rsp] , 2         ; argc 必須是 2（程式名稱 + IP:PORT）
+    mov dword [soft] , FRAME_MAX    ; 沒給上限：只受一個 frame 限制
+    cmp qword [rsp] , 2         ; argc 是 2（程式名稱 + IP:PORT）或 3
+    je .args_ok
+    cmp qword [rsp] , 3
     jne .usage
+    mov rdi , [rsp + 24]        ; argv[2]：MAX_TOKENS
+    mov rsi , TOKENS_MAX
+    call parse_num
+    cmp rax , 0
+    jle .usage
+    cmp byte [rdx] , 0          ; 後面不能有別的字元
+    jne .usage
+    imul eax , eax , BYTES_PER_TOKEN
+    mov [soft] , eax
+.args_ok:
 
     ; ---- 2. 解析 IP:PORT ----
     mov rdi , [rsp + 16]        ; argv[1]：IP:PORT 字串的位址（用 mov 拿出指標的值）
@@ -384,7 +401,13 @@ _start:
 .fit:
     lea rax , [r13 + r15 + RECORD_HDR]
     cmp rax , FRAME_MAX
+    ja .drop                    ; byte 上限：一定要丟
+    mov ecx , [soft]
+    cmp rax , rcx
     jbe .fits
+    cmp r13 , 1                 ; token 上限：只丟歷史，這一行本身超過也照送
+    jbe .fits
+.drop:
     lea rdi , [hist]
     mov rsi , r13
     call history_drop_first wrt ..plt

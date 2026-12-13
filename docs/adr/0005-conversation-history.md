@@ -55,11 +55,12 @@ Three facts constrain it:
 
 The client drops the oldest user and assistant pair until the request fits in one frame, and says so. A single line that does not fit is refused. Joining frames with `MORE` is not used.
 
+The client takes an optional token budget as its second argument and drops pairs in the same way when the history is over it. It estimates 3 bytes as one token. It does not use the reported `usage`: that counts reasoning tokens, which are not stored, and it arrives only after a request. A new line that is over the budget on its own is still sent.
+
 ## Consequences
 
 - The relay keeps no state, so fork per client needs no change for history.
 - The history disappears when the client exits.
 - Most of the client changes. The `flags` demo can no longer chat with the relay with a plain payload.
 - One frame limits the whole history to about 65536 bytes, including the new line.
-- Token-budget trimming (E5) happens in the client, which would have to read the numbers from the usage line.
 - The relay's buffers must cover the worst case of many small records.
