@@ -11,6 +11,8 @@ extern frame_read           ; frame.asm
 extern history_init         ; history.asm
 extern history_append       ; history.asm
 extern history_drop_first   ; history.asm
+extern term_is_tty          ; term.asm
+extern term_sanitize        ; term.asm
 
 global _start               ; 程式進入點，ld 會找這個名字
 global parse_addr:function  ; 公開給 ctypes 測試用（build/libclient.so）
@@ -99,6 +101,8 @@ hist:   resb HIST_CAP       ; 對話紀錄，本身就是 REQUEST 的 payload（
 ip:     resd 1              ; parse_addr 寫入的 IP（host 位元組序）
 port:   resw 1              ; parse_addr 寫入的 port
 soft:   resd 1              ; token 上限換算成 bytes
+out_tty: resb 1             ; stdout 是不是終端機
+err_tty: resb 1             ; stderr 是不是終端機
 rtype:  resb 1              ; frame_read 寫入收到的 type
 rflags: resb 1              ; frame_read 寫入收到的 flags（用不到，但 frame_read 需要地方寫）
 numbuf: resb NUM_SIZE       ; fmt_uint 把錯誤碼轉成文字寫在這裡
@@ -359,6 +363,13 @@ _start:
     cmp rax , 0
     jne .bad_addr
 
+    mov edi , STDOUT
+    call term_is_tty wrt ..plt
+    mov [out_tty] , al
+    mov edi , STDERR
+    call term_is_tty wrt ..plt
+    mov [err_tty] , al
+
     lea rdi , [hist]
     mov esi , HIST_CAP
     call history_init wrt ..plt
@@ -476,17 +487,7 @@ _start:
 
     ; ---- 9. RESPONSE：payload 印到 stdout，再加一個換行 ----
 .got_response:
-    mov eax , SYS_WRITE
-    mov edi , STDOUT
-    lea rsi , [buf]
-    mov rdx , r15               
-    syscall
-    mov eax , SYS_WRITE         
-    mov edi , STDOUT
-    lea rsi , [nl]
-    mov edx , 1
-    syscall
-    ; shortcut: 跟 flags.asm 一樣，stdout 短寫不重試
+    ; 先存進歷史（原文），再處理要印的內容
     lea rdi , [buf]
     mov rsi , r15
     call strip_usage            ; rax = 要存的長度
@@ -498,6 +499,26 @@ _start:
     lea r8 , [buf]
     call history_append wrt ..plt
     mov r13 , rax               ; 這一輪確定存下來了
+
+    cmp byte [out_tty] , 0      ; 終端機上去掉控制字元（ADR 0008）
+    je .print_reply
+    lea rdi , [buf]
+    mov rsi , r15
+    mov rdx , rdi
+    call term_sanitize wrt ..plt
+    mov r15 , rax
+.print_reply:
+    mov eax , SYS_WRITE
+    mov edi , STDOUT
+    lea rsi , [buf]
+    mov rdx , r15
+    syscall
+    mov eax , SYS_WRITE
+    mov edi , STDOUT
+    lea rsi , [nl]
+    mov edx , 1
+    syscall
+    ; shortcut: 跟 flags.asm 一樣，stdout 短寫不重試
     jmp .next_line
 
     ; ---- 10. ERR：印 "relay error 碼: 訊息" 到 stderr ----
@@ -529,11 +550,19 @@ _start:
     mov edx , msg_colon_len
     syscall
 
+    sub r15 , 2                 ; 訊息長度 = payload 長度 − 2（上面已經確認 >= 2）
+    cmp byte [err_tty] , 0
+    je .print_err
+    lea rdi , [buf + 2]
+    mov rsi , r15
+    mov rdx , rdi
+    call term_sanitize wrt ..plt
+    mov r15 , rax
+.print_err:
     mov eax , SYS_WRITE
     mov edi , STDERR
     lea rsi , [buf + 2]         ; 訊息在錯誤碼後面
     mov rdx , r15
-    sub rdx , 2                 ; 訊息長度 = payload 長度 − 2（上面已經確認 >= 2）
     syscall
 
     mov eax , SYS_WRITE
