@@ -18,6 +18,8 @@ The relay makes one plain HTTP call per request.
 - **Body:** the user's line goes into a single user message. The line is JSON-escaped first: `"`, `\`, newlines and other control characters.
 - **Status:** the relay accepts only status 200. Any other status becomes ERR code 4.
 - **Reply:** the relay finds the reply text in the response `content` field and unescapes it, including `\uXXXX` and surrogate pairs, into UTF-8.
+- **Usage:** if the reply has a `usage` object, the relay appends a line `[tokens: prompt P, completion C, total T]` to the reply text. It leaves the line out when `usage` is missing or the line does not fit in one frame. A client that stores history must remove the line.
+- **Usage when streaming:** checked on the home server. With `stream_options.include_usage`, the chunk before `[DONE]` has an empty `choices` array and the `usage` object; earlier chunks have `"usage": null` or none.
 - **Buffers:** the response buffer has a fixed size. A response that does not fit becomes ERR code 5.
 - **Connection failure:** a failed connect to llama-swap becomes ERR code 3.
 - **Timeouts:** the relay sets no short receive timeout, because llama-swap may need time to load a model on the first request.

@@ -19,6 +19,7 @@ extern http_build_chat_body
 extern http_build_request
 extern http_read_reply
 extern http_extract_content
+extern http_format_usage
 
 global _start
 
@@ -263,8 +264,18 @@ serve:
     je .reply_big
     test rax, rax
     js .bad_reply
+    mov r12, rax                ; reply length
 
-    mov r8, rax
+    lea rdi, [reply]            ; append the token usage if it fits in the frame
+    mov rsi, r13
+    lea rdx, [content]
+    add rdx, r12
+    mov ecx, FRAME_MAX
+    sub rcx, r12
+    call http_format_usage
+    add r12, rax
+
+    mov r8, r12
     mov rdi, rbx
     mov esi, TYPE_RESPONSE
     xor edx, edx
