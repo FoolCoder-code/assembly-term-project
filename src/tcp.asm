@@ -1,4 +1,4 @@
-; TCP helpers. System V ABI: args in rdi, rsi, rdx, r8, r9; return in rax; negative = -errno.
+; TCP helpers. System V ABI: args in rdi, rsi, rdx, rcx, r8, r9; return in rax; negative = -errno.
 ; long tcp_connect(uint32_t ip, uint16_t port)     ; host order, e.g. 0x7F000001, 9000; returns fd
 ; long send_all(long fd, const void *buf, size_t n) ; sends all n bytes; returns 0 or -errno
 ; long recv_some(long fd, void *buf, size_t n)      ; one recv; bytes, 0 if peer closed, or -errno
