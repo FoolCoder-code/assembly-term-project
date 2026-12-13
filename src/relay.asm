@@ -44,6 +44,9 @@ EAGAIN      equ 11
 REAP_S      equ 1           ; how often an idle relay collects finished children
 WNOHANG     equ 1
 CHILD_MAX   equ 8           ; live children; more clients wait in the backlog
+CLOCK_MONOTONIC equ 1
+RESULT_OK   equ 0           ; other values are ERR codes
+RESULT_GONE equ 255
 
 ROLE_USER     equ 1
 TYPE_REQUEST  equ 1
@@ -75,6 +78,22 @@ ERR_MSG err_big,      ERR_REPLY_BIG, "upstream response too large"
 ERR_MSG err_timeout,  ERR_TIMEOUT,   "upstream timed out"
 msg_usage:  db "usage: relay BIND_IP:PORT UPSTREAM_IP:PORT MODEL", 10
 msg_usage_len equ $ - msg_usage
+log_listen: db "relay: listening on "
+log_listen_len equ $ - log_listen
+log_up:     db ", upstream "
+log_up_len  equ $ - log_up
+log_model:  db ", model "
+log_model_len equ $ - log_model
+log_turns:  db "relay: turns="
+log_turns_len equ $ - log_turns
+log_bytes:  db " bytes="
+log_bytes_len equ $ - log_bytes
+log_result: db " result="
+log_result_len equ $ - log_result
+log_ok:     db "ok"
+log_err:    db "err-"
+log_gone:   db "gone"
+log_nl:     db 10
 msg_listen: db "relay: cannot listen or accept", 10
 msg_listen_len equ $ - msg_listen
 
@@ -90,6 +109,14 @@ model_len:  resq 1
 rtype:      resb 1
 rflags:     resb 1
 live:       resq 1          ; children not yet reaped
+result:     resb 1          ; for the log line of this request
+turns:      resq 1
+nbytes:     resq 1
+started:    resq 2          ; struct timespec
+ended:      resq 2
+logline:    resb 128
+bind_text:  resq 1
+iov:        resq 14         ; the startup line: seven (address, length) pairs
 role:       resb 1          ; one turn of the request, for history_next
 turn_text:  resq 1
 turn_len:   resq 1
@@ -106,6 +133,7 @@ _start:
     jne usage
 
     mov rdi, [rsp + 16]
+    mov [bind_text], rdi
     lea rsi, [bind_ip]
     lea rdx, [bind_port]
     call parse_addr
@@ -140,6 +168,7 @@ _start:
     mov esi, REAP_S             ; accept returns EAGAIN after this, to reap
     xor edx, edx
     call tcp_set_timeouts
+    call log_start
 
 accept_loop:
     xor edx, edx
@@ -230,7 +259,14 @@ serve:
     push r13                    ; scratch length or result
     mov rbx, rdi
 
+    mov byte [result], RESULT_GONE
+    mov qword [turns], 0
+    mov qword [nbytes], 0
+    lea rsi, [started]
+    call now
+
     mov esi, CLIENT_RECV_S
+    mov rdi, rbx
     mov edx, CLIENT_SEND_S
     call tcp_set_timeouts
     mov rdi, rbx
@@ -249,6 +285,7 @@ serve:
     test rax, rax
     js .done                    ; the client left: nobody to answer
     mov r12, rax
+    mov [nbytes], rax
     cmp byte [rtype], TYPE_REQUEST
     jne .bad_header
     test byte [rflags], FLAG_MORE
@@ -268,6 +305,7 @@ serve:
     js .bad_request
     jz .checked
     mov r13, rax
+    inc qword [turns]
     jmp .check_turn
 .checked:
     cmp byte [role], ROLE_USER  ; the last turn is the new line
@@ -357,6 +395,9 @@ serve:
     xor edx, edx
     lea rcx, [content]
     call frame_write            ; a client that left just makes this fail
+    test rax, rax
+    jnz .done
+    mov byte [result], RESULT_OK
     jmp .done
 
 .bad_header:
@@ -391,6 +432,8 @@ serve:
     lea rcx, [err_big]
     mov r8d, err_big_len
 .send_err:
+    mov al, [rcx + 1]           ; the ERR code
+    mov [result], al
     mov rdi, rbx
     mov esi, TYPE_ERR
     xor edx, edx
@@ -401,6 +444,8 @@ serve:
 ; destroy the ERR frame, so half-close and drain first.
 ; The total deadline also bounds this drain.
 .reject:
+    mov al, [rcx + 1]
+    mov [result], al
     mov rdi, rbx
     mov esi, TYPE_ERR
     xor edx, edx
@@ -418,9 +463,142 @@ serve:
     jg .drain
 
 .done:
+    call log_request
     pop r13
     pop r12
     pop rbx
+    ret
+
+%macro EMIT 2                   ; %1 = address, %2 = length; appends at rdi
+    lea rsi, [%1]
+    mov ecx, %2
+    rep movsb
+%endmacro
+
+; now: rsi=struct timespec to fill
+now:
+    push rdi
+    mov eax, 228                ; clock_gettime
+    mov edi, CLOCK_MONOTONIC
+    syscall
+    pop rdi
+    ret
+
+; put_number: append rax in decimal at rdi
+put_number:
+    mov ecx, 10
+    xor r8d, r8d
+.split:
+    xor edx, edx
+    div rcx
+    add dl, '0'
+    push rdx
+    inc r8d
+    test rax, rax
+    jnz .split
+.digits:
+    pop rax
+    stosb
+    dec r8d
+    jnz .digits
+    ret
+
+; "relay: turns=N bytes=N result=R S.Ts", one write so that children do not interleave
+log_request:
+    lea rsi, [ended]
+    call now
+    lea rdi, [logline]
+    EMIT log_turns, log_turns_len
+    mov rax, [turns]
+    call put_number
+    EMIT log_bytes, log_bytes_len
+    mov rax, [nbytes]
+    call put_number
+    EMIT log_result, log_result_len
+    movzx eax, byte [result]
+    cmp al, RESULT_OK
+    jne .not_ok
+    EMIT log_ok, 2
+    jmp .time
+.not_ok:
+    cmp al, RESULT_GONE
+    jne .code
+    EMIT log_gone, 4
+    jmp .time
+.code:
+    push rax
+    EMIT log_err, 4
+    pop rax
+    call put_number
+.time:
+    mov al, ' '
+    stosb
+    mov rax, [ended]            ; tenths of a second since the start
+    sub rax, [started]
+    imul rax, rax, 10
+    mov rcx, rax
+    mov rax, [ended + 8]
+    sub rax, [started + 8]
+    cqo
+    mov r8, 100000000
+    idiv r8                     ; -9..9, rounded toward zero
+    test rdx, rdx
+    jns .floor
+    dec rax
+.floor:
+    add rax, rcx
+    mov ecx, 10
+    xor edx, edx
+    div rcx
+    push rdx
+    call put_number
+    mov al, '.'
+    stosb
+    pop rax
+    add al, '0'
+    stosb
+    mov al, 's'
+    stosb
+    mov al, 10
+    stosb
+    lea rsi, [logline]
+    mov rdx, rdi
+    sub rdx, rsi
+    mov eax, 1                  ; write(stderr)
+    mov edi, 2
+    syscall
+    ret
+
+; "relay: listening on A, upstream B, model M", from the arguments, in one writev
+%macro IOV 3                    ; %1 = slot, %2 = address, %3 = length
+    lea rax, [%2]
+    mov [iov + %1 * 16], rax
+    mov qword [iov + %1 * 16 + 8], %3
+%endmacro
+
+log_start:
+    IOV 0, log_listen, log_listen_len
+    mov rax, [bind_text]
+    mov [iov + 16], rax
+    mov rdi, rax
+    call strlen
+    mov [iov + 24], rax
+    IOV 2, log_up, log_up_len
+    mov rax, [up_host]
+    mov [iov + 48], rax
+    mov rax, [up_host_len]
+    mov [iov + 56], rax
+    IOV 4, log_model, log_model_len
+    mov rax, [model]
+    mov [iov + 80], rax
+    mov rax, [model_len]
+    mov [iov + 88], rax
+    IOV 6, log_nl, 1
+    mov eax, 20                 ; writev(stderr, iov, 7)
+    mov edi, 2
+    lea rsi, [iov]
+    mov edx, 7
+    syscall
     ret
 
 section .note.GNU-stack noalloc noexec nowrite progbits

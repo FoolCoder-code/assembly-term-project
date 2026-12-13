@@ -58,10 +58,10 @@ The relay writes to stderr, one `write` per line:
 ```text
 relay: listening on 0.0.0.0:9000, upstream 127.0.0.1:8100, model my-model
 relay: turns=3 bytes=128 result=ok 1.2s
-relay: turns=0 bytes=65537 result=err-2 0.0s
+relay: turns=0 bytes=0 result=err-2 0.0s
 ```
 
-`turns` and `bytes` describe the request. `result` is `ok`, `err-N` with the code of [ADR 0001](0001-frame-protocol.md), or `gone` when the client left. Message text is never logged.
+`turns` and `bytes` describe the request, and are 0 when it was refused unread. `result` is `ok`, `err-N` with the code of [ADR 0001](0001-frame-protocol.md), or `gone` when the client left. Message text is never logged.
 
 ## Consequences
 
