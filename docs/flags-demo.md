@@ -27,7 +27,7 @@ build/flags PORT TYPE FLAGS < payload
 
 ```bash
 make
-sudo apt install tcpdump      # 沒裝過才需要
+sudo pacman -S tcpdump        # 沒裝過才需要
 ```
 
 需要開 3 個終端機。
