@@ -36,11 +36,15 @@ sequenceDiagram
     U->>C: one line of text
     C->>R: REQUEST frame (history and new line)
     R->>R: JSON-escape, build HTTP request
-    R->>L: POST /v1/chat/completions (stream false)
-    L-->>R: HTTP response, then close
-    R->>R: check status, extract and unescape content
-    R-->>C: RESPONSE frame (or ERR frame)
-    C-->>U: print the reply
+    R->>L: POST /v1/chat/completions (stream true)
+    loop each event of the stream
+        L-->>R: data: line with a piece of content
+        R-->>C: RESPONSE frame with MORE (or ERR frame)
+        C-->>U: print the piece
+    end
+    L-->>R: data: [DONE]
+    R-->>C: last RESPONSE frame (usage line)
+    C->>C: store the whole reply
 ```
 
 If anything fails after the relay accepts the connection, the relay sends an ERR frame. The error codes are listed in ADR 0001.
@@ -66,10 +70,10 @@ Every length field that arrives over the network is checked before it is used. T
 | term | client | Detect a terminal, clean the text printed on it, show the spinner |
 | lineedit | client | Edit a line in raw mode and recall earlier ones |
 | json | relay | Escape text, unescape JSON strings to UTF-8 |
-| http | relay | Build the request, read the response, extract `content` |
+| http | relay | Build the request, read the stream line by line, extract each `content` |
 | relay | relay | Accept a connection, run one exchange |
 | client | client | Chat loop: read a line, send the history, print and store the reply |
 
 ## Out of scope
 
-Sessions, streaming, TLS and DNS.
+Sessions, TLS and DNS.
