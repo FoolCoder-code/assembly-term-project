@@ -359,12 +359,22 @@ def test_port_in_use_is_exit_1():
     assert r.returncode == 1
 
 
-@pytest.mark.skipif(not CAPTURED.exists(), reason="no captured llama reply yet")
-def test_replays_captured_llama_reply(relay):
+def test_replays_captured_llama_reply_with_usage(relay):
     raw = CAPTURED.read_bytes()
-    want = json.loads(raw.partition(b"\r\n\r\n")[2])["choices"][0]["message"]["content"]
+    data = json.loads(raw.partition(b"\r\n\r\n")[2])
+    usage = data["usage"]
+    want = (data["choices"][0]["message"]["content"]
+            + "\n[tokens: prompt {prompt_tokens}, completion {completion_tokens},"
+              " total {total_tokens}]".format(**usage))
     port, _, _ = relay(raw)
     assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, want.encode())
+
+
+def test_usage_that_does_not_fit_in_the_frame_is_left_out(relay):
+    body = json.dumps({"choices": [{"message": {"content": "x" * 65530}}],
+                       "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}})
+    port, _, _ = relay(b"HTTP/1.0 200 OK\r\n\r\n" + body.encode())
+    assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"x" * 65530)
 
 
 # --- the chat client against the real relay ---
