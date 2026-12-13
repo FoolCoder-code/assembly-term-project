@@ -1,0 +1,300 @@
+import ctypes
+import json
+import pathlib
+import socket
+import struct
+import subprocess
+import threading
+import time
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BUILD = ROOT / "build"
+CAPTURED = ROOT / "tests" / "fixtures" / "llama_reply.http"
+REQUEST, RESPONSE, ERR = 1, 2, 3
+LOCALHOST = 0x7F000001
+
+
+@pytest.fixture(scope="session", autouse=True)
+def built():
+    subprocess.run(["make", "-C", str(ROOT), "all"], check=True)
+
+
+# --- address parser (ctypes) ---
+
+def parse(text):
+    lib = ctypes.CDLL(str(BUILD / "libaddr.so"))
+    lib.parse_addr.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32),
+                               ctypes.POINTER(ctypes.c_uint16)]
+    lib.parse_addr.restype = ctypes.c_long
+    ip, port = ctypes.c_uint32(), ctypes.c_uint16()
+    rc = lib.parse_addr(text.encode(), ctypes.byref(ip), ctypes.byref(port))
+    return rc, ip.value, port.value
+
+
+@pytest.mark.parametrize("text,ip,port", [
+    ("127.0.0.1:8100", LOCALHOST, 8100),
+    ("0.0.0.0:1", 0, 1),
+    ("255.255.255.255:65535", 0xFFFFFFFF, 65535),
+    ("100.64.1.2:9000", 0x64400102, 9000),
+])
+def test_parse_addr_ok(text, ip, port):
+    assert parse(text) == (0, ip, port)
+
+
+@pytest.mark.parametrize("text", [
+    "", "127.0.0.1", "127.0.0.1:", ":80", "127.0.1:80", "1.2.3.4.5:80", "256.0.0.1:80",
+    "1..2.3:80", "1.2.3.4:0", "1.2.3.4:65536", "1.2.3.4:80x", "a.b.c.d:80", " 1.2.3.4:80",
+    "1.2.3.4:99999999999999999999",
+])
+def test_parse_addr_bad(text):
+    assert parse(text)[0] == -1
+
+
+# --- the relay executable (black box) ---
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class FakeLlama:
+    """Accepts connections and answers each with a fixed raw HTTP reply."""
+
+    def __init__(self, reply, gate=None):
+        self.reply = reply
+        self.gate = gate  # a Semaphore that holds back each reply
+        self.requests = []
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            with c:
+                data = b""
+                while True:
+                    head, sep, body = data.partition(b"\r\n\r\n")
+                    if sep:
+                        length = int(head.split(b"Content-Length: ")[1].split(b"\r\n")[0])
+                        if len(body) >= length:
+                            break
+                    chunk = c.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                self.requests.append(data)
+                if self.gate:
+                    self.gate.acquire()
+                try:
+                    c.sendall(self.reply)
+                except OSError:
+                    pass
+
+
+def http_reply(content, status=b"200 OK"):
+    body = json.dumps({"choices": [{"message": {"role": "assistant", "content": content}}]},
+                      ensure_ascii=False).encode()
+    return b"HTTP/1.1 " + status + b"\r\nContent-Type: application/json\r\n\r\n" + body
+
+
+@pytest.fixture
+def relay():
+    procs, fakes = [], []
+
+    def start(reply=None, upstream_port=None, model="test-model", gate=None):
+        if reply is not None:
+            fakes.append(FakeLlama(reply, gate))
+            upstream_port = fakes[-1].port
+        port = free_port()
+        p = subprocess.Popen([str(BUILD / "relay"), f"127.0.0.1:{port}",
+                              f"127.0.0.1:{upstream_port}", model])
+        procs.append(p)
+        deadline = time.time() + 5
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                assert p.poll() is None and time.time() < deadline, "relay did not start"
+                time.sleep(0.02)
+        return port, (fakes[-1] if reply is not None else None), p
+
+    yield start
+    for p in procs:
+        p.kill()
+        p.wait()
+    for f in fakes:
+        f.sock.close()
+
+
+def frame(type_, payload=b"", flags=0, length=None):
+    n = len(payload) if length is None else length
+    return struct.pack(">BBBBI", 1, type_, flags, 0, n) + payload
+
+
+def read_all(c):
+    data = b""
+    while chunk := c.recv(65536):
+        data += chunk
+    return data
+
+
+def exchange(port, raw):
+    """Send raw bytes, read to EOF, return (type, payload) of the single reply frame."""
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+        c.sendall(raw)
+        data = read_all(c)
+    version, type_, flags, reserved, length = struct.unpack(">BBBBI", data[:8])
+    assert (version, flags, reserved) == (1, 0, 0)
+    assert len(data) == 8 + length
+    return type_, data[8:]
+
+
+def err_code(reply):
+    type_, payload = reply
+    assert type_ == ERR
+    assert payload[2:].decode()  # there is a UTF-8 message
+    return struct.unpack(">H", payload[:2])[0]
+
+
+def test_reply_round_trip(relay):
+    port, llama, _ = relay(http_reply("你好 \"there\"\n"))
+    line = "嗨 \"quoted\" \\ back"
+    assert exchange(port, frame(REQUEST, line.encode())) == (RESPONSE, "你好 \"there\"\n".encode())
+    head, _, body = llama.requests[-1].partition(b"\r\n\r\n")
+    assert head.startswith(b"POST /v1/chat/completions HTTP/1.0\r\n")
+    assert f"Host: 127.0.0.1:{llama.port}".encode() in head
+    assert f"Content-Length: {len(body)}".encode() in head
+    sent = json.loads(body)
+    assert sent["model"] == "test-model"
+    assert sent["stream"] is False
+    assert sent["messages"] == [{"role": "user", "content": line}]
+
+
+def test_largest_request_payload(relay):
+    port, llama, _ = relay(http_reply("ok"))
+    line = b"\x01" * 65536  # worst case for escaping
+    assert exchange(port, frame(REQUEST, line)) == (RESPONSE, b"ok")
+    body = llama.requests[-1].partition(b"\r\n\r\n")[2]
+    assert json.loads(body)["messages"][0]["content"] == line.decode()
+
+
+def test_serves_clients_one_after_another(relay):
+    port, _, _ = relay(http_reply("ok"))
+    for _ in range(3):
+        assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"ok")
+
+
+def test_non_200_is_err_4(relay):
+    port, _, _ = relay(http_reply("no", status=b"500 Internal Server Error"))
+    assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 4
+
+
+@pytest.mark.parametrize("reply", [b"", b"HTTP/1.1 200 OK\r\n\r\n{}"])
+def test_malformed_upstream_reply_is_err_4(relay, reply):
+    port, _, _ = relay(reply)
+    assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 4
+
+
+def test_refused_upstream_is_err_3(relay):
+    port, _, _ = relay(upstream_port=free_port())
+    assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 3
+
+
+def test_upstream_reply_over_buffer_is_err_5(relay):
+    port, _, _ = relay(http_reply("x" * (1 << 20)))
+    assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 5
+
+
+def test_content_over_frame_limit_is_err_5(relay):
+    port, _, _ = relay(http_reply("x" * 65537))
+    assert err_code(exchange(port, frame(REQUEST, b"hi"))) == 5
+
+
+def test_content_at_frame_limit_is_sent(relay):
+    port, _, _ = relay(http_reply("x" * 65536))
+    assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"x" * 65536)
+
+
+@pytest.mark.parametrize("raw", [
+    b"\x09\x01\x00\x00\x00\x00\x00\x00",        # wrong version
+    frame(RESPONSE, b"hi"),                     # only REQUEST is accepted
+    frame(REQUEST, b"hi", flags=0x02),          # MORE: the relay does not join frames
+])
+def test_bad_header_is_err_1(relay, raw):
+    port, _, _ = relay(http_reply("ok"))
+    assert err_code(exchange(port, raw)) == 1
+    assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"ok")
+
+
+def test_over_length_is_err_2_without_waiting_for_the_payload(relay):
+    port, _, _ = relay(http_reply("ok"))
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+        c.sendall(frame(REQUEST, length=65537))
+        data = read_all(c)  # the relay half-closes after the ERR frame
+    assert data[1] == ERR and struct.unpack(">H", data[8:10])[0] == 2
+
+
+@pytest.mark.parametrize("raw", [b"", b"\x01\x01\x00", frame(REQUEST, b"abc", length=10)])
+def test_client_that_gives_up_early(relay, raw):
+    port, _, p = relay(http_reply("ok"))
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+        c.sendall(raw)
+    assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, b"ok")
+    assert p.poll() is None
+
+
+def test_client_that_disconnects_mid_reply(relay):
+    gate = threading.Semaphore(0)
+    port, llama, p = relay(http_reply("x" * 65536), gate=gate)
+    c = socket.create_connection(("127.0.0.1", port), timeout=5)
+    c.sendall(frame(REQUEST, b"hi"))
+    deadline = time.time() + 5
+    while not llama.requests:  # the relay has read the frame and called upstream
+        assert time.time() < deadline
+        time.sleep(0.01)
+    c.close()  # the header write then draws an RST, and the payload write hits EPIPE
+    gate.release(2)
+    assert exchange(port, frame(REQUEST, b"hi"))[0] == RESPONSE
+    assert p.poll() is None
+
+
+@pytest.mark.parametrize("args", [
+    [],
+    ["127.0.0.1:9000", "127.0.0.1:8100"],
+    ["127.0.0.1", "127.0.0.1:8100", "m"],
+    ["127.0.0.1:9000", "localhost:8100", "m"],
+    ["127.0.0.1:9000", "127.0.0.1:8100", "m" * 257],
+])
+def test_usage_error(args):
+    r = subprocess.run([str(BUILD / "relay"), *args], capture_output=True, timeout=5)
+    assert r.returncode == 2
+    assert b"usage" in r.stderr
+
+
+def test_port_in_use_is_exit_1():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        r = subprocess.run([str(BUILD / "relay"), f"127.0.0.1:{s.getsockname()[1]}",
+                            "127.0.0.1:8100", "m"], capture_output=True, timeout=5)
+    assert r.returncode == 1
+
+
+@pytest.mark.skipif(not CAPTURED.exists(), reason="no captured llama reply yet")
+def test_replays_captured_llama_reply(relay):
+    raw = CAPTURED.read_bytes()
+    want = json.loads(raw.partition(b"\r\n\r\n")[2])["choices"][0]["message"]["content"]
+    port, _, _ = relay(raw)
+    assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, want.encode())
