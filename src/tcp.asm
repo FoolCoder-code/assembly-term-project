@@ -5,6 +5,9 @@
 ; long tcp_close(long fd)
 ; long tcp_listen(uint32_t ip, uint16_t port)      ; host order; returns a listening fd
 ; long tcp_accept(long fd)                         ; returns the connected fd
+; long tcp_connect_timeout(uint32_t ip, uint16_t port, long secs)  ; -EINPROGRESS on expiry
+; long tcp_set_timeouts(long fd, long recv_secs, long send_secs)   ; 0 secs = wait forever
+;   An expired recv or send returns -EAGAIN; a closed peer returns 0 from recv.
 default rel
 
 global tcp_connect:function
@@ -13,14 +16,20 @@ global recv_some:function
 global tcp_close:function
 global tcp_listen:function
 global tcp_accept:function
+global tcp_connect_timeout:function
+global tcp_set_timeouts:function
 
 section .text
 
 ; long tcp_connect(uint32_t ip, uint16_t port)  ; ip、port 是 host 位元組序
 tcp_connect:
+    xor edx, edx                ; 0 = 不限時，接著走 tcp_connect_timeout
+tcp_connect_timeout:            ; rdx = connect 逾時秒數
     push rbx
     push r12
+    push r13
     sub rsp, 16                 ; 放 sockaddr_in
+    mov r13, rdx
 
     mov word [rsp], 2          ; sin_family: AF_INET
     rol si, 8                   ; port 轉網路位元組序
@@ -38,6 +47,13 @@ tcp_connect:
     js .out                     ; 失敗，rax 已是 -errno
     mov rbx, rax                ; 存下 fd
 
+    mov rdi, rax                ; Linux 的 SO_SNDTIMEO 也限制 connect
+    mov esi, 21                 ; SO_SNDTIMEO
+    mov rdx, r13
+    call set_timeout
+    test rax, rax
+    js .fail
+
     mov eax, 42                 ; Syscall: connect
     mov rdi, rbx                ; fd
     mov rsi, rsp                ; sockaddr_in
@@ -46,6 +62,7 @@ tcp_connect:
     test rax, rax
     jns .connected
 
+.fail:
     mov r12, rax                ; 存下 connect 錯誤
     mov eax, 3                  ; Syscall: close
     mov rdi, rbx
@@ -57,8 +74,43 @@ tcp_connect:
     mov rax, rbx                ; 回傳 fd
 .out:
     add rsp, 16
+    pop r13
     pop r12
     pop rbx
+    ret
+
+; long tcp_set_timeouts(long fd, long recv_secs, long send_secs)
+tcp_set_timeouts:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12, rdx                ; send_secs
+    mov rdx, rsi
+    mov esi, 20                 ; SO_RCVTIMEO
+    call set_timeout
+    test rax, rax
+    js .out
+    mov rdi, rbx
+    mov esi, 21                 ; SO_SNDTIMEO
+    mov rdx, r12
+    call set_timeout
+.out:
+    pop r12
+    pop rbx
+    ret
+
+; set_timeout: rdi=fd esi=SO_RCVTIMEO|SO_SNDTIMEO rdx=seconds -> 0 or -errno
+set_timeout:
+    sub rsp, 16                 ; struct timeval { sec, usec }
+    mov [rsp], rdx
+    mov qword [rsp + 8], 0
+    mov edx, esi                ; optname
+    mov esi, 1                  ; SOL_SOCKET
+    mov r10, rsp
+    mov r8d, 16
+    mov eax, 54                 ; setsockopt
+    syscall
+    add rsp, 16
     ret
 
 ; long send_all(long fd, const void *buf, size_t len)  ; 0 或 -errno
