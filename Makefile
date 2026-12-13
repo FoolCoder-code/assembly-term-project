@@ -4,7 +4,7 @@ BUILD := build
 
 .PHONY: all test clean
 
-all: $(BUILD)/echo $(BUILD)/libtcp.so $(BUILD)/libframe.so $(BUILD)/libjson.so $(BUILD)/libhttp.so $(BUILD)/libflags.so $(BUILD)/flags $(BUILD)/libaddr.so $(BUILD)/relay $(BUILD)/relay-fast $(BUILD)/libclient.so $(BUILD)/client
+all: $(BUILD)/echo $(BUILD)/libtcp.so $(BUILD)/libframe.so $(BUILD)/libjson.so $(BUILD)/libhttp.so $(BUILD)/libflags.so $(BUILD)/flags $(BUILD)/libaddr.so $(BUILD)/relay $(BUILD)/relay-fast $(BUILD)/libclient.so $(BUILD)/client $(BUILD)/libhistory.so
 
 $(BUILD):
 	mkdir -p $@
@@ -70,3 +70,7 @@ $(BUILD)/relay-fast.o: src/relay.asm | $(BUILD)
 
 $(BUILD)/relay-fast: $(BUILD)/relay-fast.o $(BUILD)/addr.o $(BUILD)/frame.o $(BUILD)/http.o $(BUILD)/json.o $(BUILD)/tcp.o
 	$(LD) -o $@ $^
+
+# libhistory.so: the history buffer for the Python tests.
+$(BUILD)/libhistory.so: $(BUILD)/history.o
+	$(LD) -shared -o $@ $^

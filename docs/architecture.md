@@ -62,6 +62,7 @@ Every length field that arrives over the network is checked before it is used. T
 | tcp | client, relay | Sockets: connect, listen, accept, send all bytes, receive, timeouts, close |
 | addr | client, relay | Parse `IP:port` |
 | frame | client, relay | Pack and parse headers, read a complete frame |
+| history | client, relay | Append and walk the turns of a conversation |
 | json | relay | Escape text, unescape JSON strings to UTF-8 |
 | http | relay | Build the request, read the response, extract `content` |
 | relay | relay | Accept a connection, run one exchange |
