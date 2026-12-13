@@ -13,7 +13,7 @@ CLIENT_BIN = BUILD / "client"
 
 FRAME_MAX = 65536
 REQUEST, RESPONSE, ERR = 1, 2, 3
-EXIT_OK, EXIT_NET, EXIT_USAGE, EXIT_RELAY = 0, 1, 2, 3
+EXIT_OK, EXIT_USAGE = 0, 2
 BAD = -1                                           # parse_addr 格式錯誤的回傳值
 UNTOUCHED_IP, UNTOUCHED_PORT = 0xAAAAAAAA, 0xAAAA  # 輸出變數的初始值，用來確認失敗時沒被寫
 
@@ -87,7 +87,8 @@ def test_parse_addr_bad_input(lib, s):
 # =====================================================================
 # build/client 執行檔（黑箱測試）：用假的 relay 當對方，檢查線路上的 bytes、stdout、stderr
 # 用法：build/client IP:PORT < 一行
-# 結束碼：0 成功 / 1 網路錯誤或回覆不合法 / 2 用法錯誤 / 3 relay 回了 ERR
+# 一行一輪，直到 EOF。某一輪失敗只印訊息，繼續下一行
+# 結束碼：0 stdin 結束 / 2 用法錯誤
 # =====================================================================
 
 def make_frame(type_, flags, payload):
@@ -99,9 +100,14 @@ def make_err(code, message):
     return make_frame(ERR, 0, struct.pack(">H", code) + message)
 
 
+def history(*turns):
+    """ADR 0005 payload：0x00，然後每筆 (role, 內容)；role 1 = user、2 = assistant。"""
+    return b"\x00" + b"".join(bytes([role]) + struct.pack(">I", len(text)) + text
+                              for role, text in turns)
+
+
 def one_turn(line):
-    """ADR 0005 payload：0x00，然後一筆 user 紀錄（role 1、4 bytes big-endian 長度、內容）。"""
-    return b"\x00\x01" + struct.pack(">I", len(line)) + line
+    return history((1, line))
 
 
 MAX_LINE = FRAME_MAX - 6                       # 扣掉 marker 和紀錄的 header
@@ -118,16 +124,17 @@ def recv_exactly(sock, n):
 
 
 class FakeRelay:
-    """假裝是 relay：收一個 frame，記下 header 和 payload，再回一個（或不回）。"""
+    """假裝是 relay：每個連線收一個 frame、記下來，再回對應的 reply（None = 直接關閉）。"""
 
-    def __init__(self, reply=None):
-        self.reply = reply                 # 要回傳的 bytes；None = 收完直接關閉，不回
+    def __init__(self, *replies):
+        self.replies = replies or (None,)
         self.header = None
-        self.payload = None
+        self.payload = None                # 最後一次收到的
+        self.payloads = []
         self.connected = False
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(1)
+        self.sock.listen(len(self.replies))
         self.sock.settimeout(5)
         self.port = self.sock.getsockname()[1]
         self.addr = f"127.0.0.1:{self.port}"
@@ -135,19 +142,21 @@ class FakeRelay:
         self.thread.start()
 
     def _run(self):
-        try:
-            c, _ = self.sock.accept()
-        except OSError:                    # timeout 或被關閉：代表 client 沒有連過來
-            return
-        self.connected = True
-        with c:
-            c.settimeout(5)
-            self.header = recv_exactly(c, 8)
-            if len(self.header) == 8:
-                n = struct.unpack(">I", self.header[4:])[0]
-                self.payload = recv_exactly(c, n)
-            if self.reply is not None:
-                c.sendall(self.reply)
+        for reply in self.replies:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:                # timeout 或被關閉：代表 client 沒有連過來
+                return
+            self.connected = True
+            with c:
+                c.settimeout(5)
+                self.header = recv_exactly(c, 8)
+                if len(self.header) == 8:
+                    n = struct.unpack(">I", self.header[4:])[0]
+                    self.payload = recv_exactly(c, n)
+                    self.payloads.append(self.payload)
+                if reply is not None:
+                    c.sendall(reply)
 
     def close(self):
         if self.sock.fileno() == -1:               # 已經關過了（測試裡關一次，fixture 收尾又關一次）
@@ -172,8 +181,8 @@ class FakeRelay:
 def relay_factory():
     relays = []
 
-    def make(reply=None):
-        r = FakeRelay(reply)
+    def make(reply=None, *more):
+        r = FakeRelay(reply, *more)
         relays.append(r)
         return r
 
@@ -214,14 +223,6 @@ def test_prints_response_with_newline(relay_factory):
     assert r.stderr == b""
 
 
-def test_only_first_line_is_sent(relay_factory):
-    relay = relay_factory(reply=make_frame(RESPONSE, 0, b"ok"))
-    r = run_client(relay.addr, stdin=b"first\nsecond\n")
-    relay.thread.join(5)
-    assert r.returncode == EXIT_OK
-    assert relay.payload == one_turn(b"first")
-
-
 def test_line_without_newline_is_sent(relay_factory):
     relay = relay_factory(reply=make_frame(RESPONSE, 0, b"ok"))
     r = run_client(relay.addr, stdin=b"no newline")                # 直接 EOF
@@ -230,13 +231,20 @@ def test_line_without_newline_is_sent(relay_factory):
     assert relay.payload == one_turn(b"no newline")
 
 
-@pytest.mark.parametrize("stdin", [b"\n", b""], ids=["empty-line", "eof"])
-def test_empty_line_sends_empty_payload(relay_factory, stdin):
+def test_empty_line_sends_an_empty_turn(relay_factory):
     relay = relay_factory(reply=make_frame(RESPONSE, 0, b"ok"))
-    r = run_client(relay.addr, stdin=stdin)
+    r = run_client(relay.addr, stdin=b"\n")
     relay.thread.join(5)
     assert r.returncode == EXIT_OK
     assert relay.payload == one_turn(b"")
+
+
+def test_end_of_input_does_not_connect(relay_factory):
+    relay = relay_factory()
+    r = run_client(relay.addr, stdin=b"")
+    assert (r.returncode, r.stdout, r.stderr) == (EXIT_OK, b"", b"")
+    relay.close()
+    assert not relay.connected
 
 
 def test_empty_response_prints_only_newline(relay_factory):
@@ -284,17 +292,23 @@ def test_max_line(relay_factory):
     assert relay.payload == one_turn(line)
 
 
-@pytest.mark.parametrize("stdin", [b"x" * (MAX_LINE + 1), b"x" * (MAX_LINE + 1) + b"\n",
-                                   b"x" * (FRAME_MAX + 1)],
-                         ids=["eof", "newline", "over-the-read-buffer"])
-def test_line_too_long_sends_nothing(relay_factory, stdin):
+@pytest.mark.parametrize("length", [MAX_LINE + 1, FRAME_MAX, FRAME_MAX + 1, 3 * FRAME_MAX])
+def test_line_too_long_is_refused_and_the_next_one_is_sent(relay_factory, length):
     relay = relay_factory(reply=make_frame(RESPONSE, 0, b"ok"))
-    r = run_client(relay.addr, stdin=stdin)
-    assert r.returncode == EXIT_USAGE
+    r = run_client(relay.addr, stdin=b"x" * length + b"\nhi\n")
+    relay.thread.join(5)
+    assert (r.returncode, r.stdout) == (EXIT_OK, b"ok\n")
+    assert r.stderr == b"line too long: max 65530 bytes\n"
+    assert relay.payloads == [one_turn(b"hi")]     # 太長那行的尾巴不能變成下一行
+
+
+def test_line_too_long_at_end_of_input(relay_factory):
+    relay = relay_factory()
+    r = run_client(relay.addr, stdin=b"x" * (FRAME_MAX + 1))
+    assert r.returncode == EXIT_OK
     assert b"too long" in r.stderr
-    assert r.stdout == b""
     relay.close()
-    assert not relay.connected                     # 在連線之前就擋掉了
+    assert not relay.connected
 
 
 # --- 驗收條件 3：ERR frame → 印出錯誤，非 0 結束碼 ---
@@ -313,7 +327,7 @@ def test_line_too_long_sends_nothing(relay_factory, stdin):
 def test_err_frame_prints_error(relay_factory, code, message):
     relay = relay_factory(reply=make_err(code, message))
     r = run_client(relay.addr, stdin=b"hi\n")
-    assert r.returncode == EXIT_RELAY
+    assert r.returncode == EXIT_OK
     assert r.stderr == b"relay error " + str(code).encode() + b": " + message + b"\n"
     assert r.stdout == b""                         # 錯誤不能混進 stdout
 
@@ -322,7 +336,7 @@ def test_err_frame_prints_error(relay_factory, code, message):
 def test_err_frame_without_code_is_bad_reply(relay_factory, payload):
     relay = relay_factory(reply=make_frame(ERR, 0, payload))       # 錯誤碼至少要 2 bytes
     r = run_client(relay.addr, stdin=b"hi\n")
-    assert r.returncode == EXIT_NET
+    assert r.returncode == EXIT_OK
     assert b"bad reply" in r.stderr
     assert r.stdout == b""
 
@@ -330,7 +344,7 @@ def test_err_frame_without_code_is_bad_reply(relay_factory, payload):
 def test_request_frame_from_relay_is_bad_reply(relay_factory):
     relay = relay_factory(reply=make_frame(REQUEST, 0, b"x"))      # REQUEST 只能 client → relay
     r = run_client(relay.addr, stdin=b"hi\n")
-    assert r.returncode == EXIT_NET
+    assert r.returncode == EXIT_OK
     assert b"bad reply" in r.stderr
     assert r.stdout == b""
 
@@ -348,14 +362,14 @@ def test_request_frame_from_relay_is_bad_reply(relay_factory):
 def test_malformed_reply_is_not_printed(relay_factory, reply):
     relay = relay_factory(reply=reply)
     r = run_client(relay.addr, stdin=b"hi\n")
-    assert r.returncode == EXIT_NET
+    assert r.returncode == EXIT_OK
     assert r.stdout == b""                         # 失敗時輸出不可信，不能印
 
 
 def test_relay_closes_without_reply(relay_factory):
     relay = relay_factory(reply=None)
     r = run_client(relay.addr, stdin=b"hi\n")
-    assert r.returncode == EXIT_NET
+    assert r.returncode == EXIT_OK
     assert b"network error" in r.stderr
     assert r.stdout == b""
 
@@ -364,13 +378,13 @@ def test_truncated_reply(relay_factory):
     reply = make_frame(RESPONSE, 0, b"hello")[:-2]                 # payload 少 2 bytes 就關閉
     relay = relay_factory(reply=reply)
     r = run_client(relay.addr, stdin=b"hi\n")
-    assert r.returncode == EXIT_NET
+    assert r.returncode == EXIT_OK
     assert r.stdout == b""
 
 
 def test_connection_refused():
     r = run_client(f"127.0.0.1:{closed_port()}", stdin=b"hi\n")
-    assert r.returncode == EXIT_NET
+    assert r.returncode == EXIT_OK
     assert b"network error" in r.stderr
     assert r.stdout == b""
 
@@ -397,3 +411,105 @@ def test_wrong_arg_count_is_usage_error(args):
     assert r.returncode == EXIT_USAGE
     assert b"usage" in r.stderr
     assert r.stdout == b""
+
+
+# --- 多輪對話 ---
+
+def reply_frame(text):
+    return make_frame(RESPONSE, 0, text)
+
+
+def test_history_grows_by_two_turns_per_round(relay_factory):
+    relay = relay_factory(reply_frame(b"r1"), reply_frame(b"r2"), reply_frame(b"r3"))
+    r = run_client(relay.addr, stdin=b"one\ntwo\nthree")
+    relay.thread.join(5)
+    assert (r.returncode, r.stdout, r.stderr) == (EXIT_OK, b"r1\nr2\nr3\n", b"")
+    assert relay.payloads == [
+        history((1, b"one")),
+        history((1, b"one"), (2, b"r1"), (1, b"two")),
+        history((1, b"one"), (2, b"r1"), (1, b"two"), (2, b"r2"), (1, b"three")),
+    ]
+
+
+@pytest.mark.parametrize("reply,stored", [
+    (b"hi\n[tokens: prompt 1, completion 2, total 3]", b"hi"),
+    (b"a\nb\n[tokens: x]", b"a\nb"),
+    (b"\n[tokens: x]", b""),
+    (b"[tokens: x]", b""),
+    (b"hi\n[tokens: x", b"hi\n[tokens: x"),               # 沒有 ']'
+    (b"[tokens: x]\nbye", b"[tokens: x]\nbye"),           # 不是最後一行
+    (b"see [tokens: x]", b"see [tokens: x]"),             # 不是從行首開始
+    (b"a\n[tokens:x]", b"a\n[tokens:x]"),
+    (b"", b""),
+])
+def test_usage_line_is_printed_but_not_stored(relay_factory, reply, stored):
+    relay = relay_factory(reply_frame(reply), reply_frame(b"ok"))
+    r = run_client(relay.addr, stdin=b"q\nnext\n")
+    relay.thread.join(5)
+    assert r.stdout == reply + b"\nok\n"
+    assert relay.payloads[1] == history((1, b"q"), (2, stored), (1, b"next"))
+
+
+@pytest.mark.parametrize("bad,message", [
+    (make_err(3, b"down"), b"relay error 3: down\n"),
+    (None, b"network error\n"),
+    (bytes([2, RESPONSE, 0, 0, 0, 0, 0, 0]), b"network error\n"),
+    (make_frame(REQUEST, 0, b"x"), b"bad reply from relay\n"),
+], ids=["err-frame", "closed", "bad-header", "wrong-type"])
+def test_a_failed_turn_is_not_stored(relay_factory, bad, message):
+    relay = relay_factory(reply_frame(b"r1"), bad, reply_frame(b"r3"))
+    r = run_client(relay.addr, stdin=b"one\ntwo\nthree\n")
+    relay.thread.join(5)
+    assert (r.returncode, r.stdout, r.stderr) == (EXIT_OK, b"r1\nr3\n", message)
+    assert relay.payloads[2] == history((1, b"one"), (2, b"r1"), (1, b"three"))
+
+
+# --- 歷史滿了：丟最舊的一輪（ADR 0005）---
+
+DROPPED = b"history full: dropped the oldest turns\n"
+
+
+def chat(relay_factory, lines, replies):
+    relay = relay_factory(*map(reply_frame, replies))
+    r = run_client(relay.addr, stdin=b"".join(line + b"\n" for line in lines))
+    relay.thread.join(5)
+    assert r.returncode == EXIT_OK
+    assert r.stdout == b"".join(reply + b"\n" for reply in replies)
+    return relay.payloads, r.stderr
+
+
+@pytest.mark.parametrize("extra,dropped", [(0, False), (1, True)], ids=["exact-fit", "one-over"])
+def test_history_is_dropped_only_when_the_request_does_not_fit(relay_factory, extra, dropped):
+    last = b"b" * 100
+    reply = b"x" * (FRAME_MAX - len(history((1, b"q"), (2, b""), (1, last))) + extra)
+    payloads, err = chat(relay_factory, [b"q", last], [reply, b"ok"])
+    if dropped:
+        assert payloads[1] == one_turn(last)
+        assert err == DROPPED
+    else:
+        assert payloads[1] == history((1, b"q"), (2, reply), (1, last))
+        assert len(payloads[1]) == FRAME_MAX
+        assert err == b""
+
+
+def test_only_as_many_old_turns_as_needed_are_dropped(relay_factory):
+    big = b"x" * 30000
+    payloads, err = chat(relay_factory, [b"1", b"2", b"3"], [big, big, b"ok"])
+    assert err == b""
+    payloads, err = chat(relay_factory, [b"1", b"2", b"b" * 10000], [big, big, b"ok"])
+    assert payloads[2] == history((1, b"2"), (2, big), (1, b"b" * 10000))
+    assert err == DROPPED
+
+
+def test_a_reply_that_fills_a_frame_is_dropped_next_time(relay_factory):
+    payloads, err = chat(relay_factory, [b"a", b"b", b"c"], [b"r1", b"y" * FRAME_MAX, b"ok"])
+    assert payloads[2] == one_turn(b"c")
+    assert err == DROPPED
+
+
+def test_longest_line_empties_the_history(relay_factory):
+    line = b"z" * MAX_LINE
+    payloads, err = chat(relay_factory, [b"a", line, b"c"], [b"r1", b"r2", b"ok"])
+    assert payloads[1] == one_turn(line)
+    assert payloads[2] == one_turn(b"c")           # 那一輪本身也放不下了
+    assert err == DROPPED * 2

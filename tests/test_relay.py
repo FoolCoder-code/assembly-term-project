@@ -442,5 +442,14 @@ def test_client_line_in_reply_out(relay):
 def test_client_prints_the_relay_error(relay):
     port, _, _ = relay(upstream_port=free_port())
     r = run_client(port, b"hi\n")
-    assert (r.returncode, r.stdout) == (3, b"")
+    assert (r.returncode, r.stdout) == (0, b"")
     assert r.stderr == b"relay error 3: upstream connection failed\n"
+
+
+def test_client_remembers_the_first_turn(relay):
+    port, llama, _ = relay(http_reply("好"))
+    r = run_client(port, "我叫小明\n我叫什麼？\n".encode())
+    assert (r.returncode, r.stdout, r.stderr) == (0, "好\n好\n".encode(), b"")
+    body = llama.requests[-1].partition(b"\r\n\r\n")[2]
+    assert [(m["role"], m["content"]) for m in json.loads(body)["messages"]] == \
+        [("user", "我叫小明"), ("assistant", "好"), ("user", "我叫什麼？")]
