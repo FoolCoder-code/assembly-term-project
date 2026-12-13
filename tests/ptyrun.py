@@ -26,7 +26,13 @@ class Session:
         self._checked = 0
 
     def send(self, data):
-        os.write(self.master, data)
+        while data:  # keep draining, or a long paste and its echo block each other
+            readable, writable, _ = select.select([self.master], [self.master], [], 5)
+            assert readable or writable, "the program stopped reading"
+            if readable:
+                self.seen += os.read(self.master, 65536)
+            if writable:
+                data = data[os.write(self.master, data[:512]):]
 
     def _read(self, timeout):
         if not select.select([self.master], [], [], timeout)[0]:
