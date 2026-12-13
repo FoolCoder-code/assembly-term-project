@@ -80,6 +80,7 @@ RECORD_HDR  equ 5
 BYTES_PER_TOKEN equ 3
 TOKENS_MAX  equ 1000000
 
+FLAG_MORE   equ 0x02            ; 後面還有 frame（ADR 0010）
 ROLE_USER   equ 1               ; history 的角色（ADR 0005）
 ROLE_ASSISTANT equ 2
 REQUEST     equ 1               ; frame type（ADR 0001）
@@ -161,8 +162,12 @@ err_color: resb 1
 stored: resq 1              ; 回覆去掉 usage 行之後的長度
 chatting: resb 1            ; stdin 和 stdout 都是終端機：有橫幅和提示符號
 err_tty: resb 1             ; stderr 是不是終端機
+answer: resb FRAME_MAX      ; 這一輪收到的回覆內文（原文，各段接起來）
+clean:  resb FRAME_MAX      ; print_part 去掉控制字元後的內容
+alen:   resq 1              ; answer 的長度
+shown:  resq 1              ; answer 裡已經印出的長度
 rtype:  resb 1              ; frame_read 寫入收到的 type
-rflags: resb 1              ; frame_read 寫入收到的 flags（用不到，但 frame_read 需要地方寫）
+rflags: resb 1              ; frame_read 寫入收到的 flags（只看 MORE）
 numbuf: resb NUM_SIZE       ; fmt_uint 把錯誤碼轉成文字寫在這裡
 
 
@@ -343,24 +348,75 @@ fmt_uint:
 
 
 
-;print_part：把 buf[rdi, rdi+rsi) 印到 stdout；終端機上先去掉控制字元（原地改，只改這一段）
+;print_part：把 [rdi, rdi+rsi) 印到 stdout；終端機上先把去掉控制字元的內容寫到 clean
 print_part:
-    push rbx
-    lea rbx , [buf]
-    add rbx , rdi
     cmp byte [out_tty] , 0
     je .write
-    mov rdi , rbx
-    mov rdx , rbx
+    lea rdx , [clean]
     call term_sanitize wrt ..plt
     mov rsi , rax
+    lea rdi , [clean]
 .write:
     mov rdx , rsi
-    mov rsi , rbx
+    mov rsi , rdi
     mov eax , SYS_WRITE
     mov edi , STDOUT
     syscall
-    pop rbx
+    ret
+
+;keep：把 buf 的前 rdi 個 byte 接到 answer 後面（呼叫者先確認放得下）
+keep:
+    mov rcx , rdi
+    lea rsi , [buf]
+    lea rdi , [answer]
+    add rdi , [alen]
+    add [alen] , rcx
+    rep movsb
+    ret
+
+;whole_chars：rax = answer 去掉結尾不完整 UTF-8 字元後的長度（半個字等下一段再印）
+whole_chars:
+    mov rax , [alen]
+    mov ecx , 1                 ; 往回看幾個 byte
+.back:
+    cmp rcx , rax
+    ja .all
+    mov rdx , rax
+    sub rdx , rcx
+    lea r8 , [answer]           ; 有索引的位址不能直接寫 [answer + rdx]（.so 會連結失敗）
+    movzx edx , byte [r8 + rdx]
+    mov r8d , edx
+    and r8d , 0xC0
+    cmp r8d , 0x80              ; 10xxxxxx：字的中間，繼續往回找開頭
+    jne .lead
+    inc ecx
+    cmp ecx , 3
+    jbe .back
+    ret
+.lead:
+    mov r8d , 1                 ; 這個字應該有幾個 byte
+    cmp edx , 0xC0
+    jb .need
+    inc r8d
+    cmp edx , 0xE0
+    jb .need
+    inc r8d
+    cmp edx , 0xF0
+    jb .need
+    inc r8d
+.need:
+    cmp r8d , ecx
+    jbe .all
+    sub rax , rcx
+.all:
+    ret
+
+;end_line：這一輪印過內文就換行
+end_line:
+    cmp qword [alen] , 0
+    je .done
+    PRINT STDOUT, nl, 1
+.done:
     ret
 
 
@@ -407,7 +463,7 @@ strip_usage:                ; leaf function
 ;addr      [rsp+16]      指標：IP:PORT 字串，例如 "100.64.0.1:9000"，要用 parse_addr 拆成 ip 和 port
 ;line      fd 0 (stdin)  一行一輪，直到 EOF；'\n' 不送出，最多 65530 bytes
 ;輸出      位置          意思
-;回覆      fd 1 (stdout) 收到 RESPONSE 時：payload 原始 bytes，後面加一個 '\n'
+;回覆      fd 1 (stdout) 收到 RESPONSE 時：payload 原始 bytes；有 MORE 就邊收邊印，最後加一個 '\n'
 ;錯誤訊息  fd 2 (stderr) 一輪失敗時印一行說明（ERR 印 "relay error 碼: 訊息"），這輪不存，繼續下一行
 ;結束碼    exit (edi)    意思
 ;0         stdin 結束（中間某一輪失敗也是 0）
@@ -498,6 +554,8 @@ _start:
 
     ; ---- 3. 讀一行 ----
 .next_line:
+    mov qword [alen] , 0
+    mov qword [shown] , 0
     lea rdi , [buf]
     mov rsi , BUF_SIZE          ; 65537：多 1 byte 給剛好 65536 bytes 那一行的 '\n'
     cmp byte [chatting] , 0
@@ -597,7 +655,33 @@ _start:
     jl .close_fail              ; 失敗：buf、rtype 的內容不可信，不能印
     mov r15 , rax               ; r15 = 收到的 payload 長度（送出的長度已經用不到）
 
+    ; 有 MORE：回覆的一段。接到 answer，完整的字馬上印，再收下一個 frame
+    cmp byte [rtype] , RESPONSE
+    jne .closed
+    test byte [rflags] , FLAG_MORE
+    jz .closed
+    mov rax , [alen]
+    add rax , r15
+    cmp rax , FRAME_MAX
+    ja .too_big                 ; 各段加起來超過上限
+    mov rdi , r15
+    call keep
+    call whole_chars            ; rax = answer 裡到最後一個完整字元的長度
+    mov r12 , rax
+    mov rsi , rax
+    sub rsi , [shown]
+    lea rdi , [answer]
+    add rdi , [shown]
+    call print_part
+    mov [shown] , r12
+    jmp .receive
+.too_big:
+    mov rdi , rbx
+    call tcp_close wrt ..plt
+    jmp .bad_reply
+
     ; ---- 7. 關閉連線 ----
+.closed:
     mov rdi , rbx
     call tcp_close wrt ..plt    ; 之後的錯誤都跳 .bad_reply，不能再跳 .close_fail（會 close 兩次）
 
@@ -608,53 +692,50 @@ _start:
     je .got_err
     jmp .bad_reply              ; type 1（REQUEST）只能 client → relay，relay 回這個是錯的
 
-    ; ---- 9. RESPONSE：payload 印到 stdout，再加一個換行 ----
+    ; ---- 9. 最後一個 RESPONSE：剩下的內文和 usage 行 ----
 .got_response:
     ; 先存進歷史（原文），再處理要印的內容
     lea rdi , [buf]
     mov rsi , r15
-    call strip_usage            ; rax = 要存的長度
+    call strip_usage            ; rax = 要存的內文長度
     mov [stored] , rax
-    mov r9 , rax
+    mov rdi , rax
+    add rax , [alen]
+    cmp rax , FRAME_MAX
+    ja .bad_reply
+    call keep
     lea rdi , [hist]
     mov rsi , r14
     mov edx , HIST_CAP
     mov ecx , ROLE_ASSISTANT
-    lea r8 , [buf]
+    lea r8 , [answer]
+    mov r9 , [alen]
     call history_append wrt ..plt
     mov r13 , rax               ; 這一輪確定存下來了
 
-    ; 分兩段印：內文、usage 行（和它前面的換行）
-    xor r12d , r12d             ; 這一段的開頭
-    mov rdx , [stored]
-    cmp rdx , r15
-    je .rest                    ; 沒有 usage 行
-    mov esi , edx
-    xor edi , edi
+    mov rsi , [alen]            ; 還沒印的內文
+    sub rsi , [shown]
+    lea rdi , [answer]
+    add rdi , [shown]
     call print_part
     mov r12 , [stored]
-    test r12 , r12
-    jz .dim
-    PRINT STDOUT, nl, 1
-    inc r12                     ; 跳過換行本身
+    cmp r12 , r15
+    je .reply_end               ; 沒有 usage 行
+    lea rax , [buf]
+    cmp byte [rax + r12] , 10   ; 跳過換行本身
+    jne .dim
+    PRINT STDOUT, nl, 1         ; 換行在變暗之前印
+    inc r12
 .dim:
     STYLE out_color, STDOUT, sgr_dim, SGR4
-    mov rdi , r12
+    lea rdi , [buf]
+    add rdi , r12
     mov rsi , r15
     sub rsi , r12
     call print_part
     STYLE out_color, STDOUT, sgr_reset, SGR4
-    jmp .reply_end
-.rest:
-    xor edi , edi
-    mov rsi , r15
-    call print_part
 .reply_end:
-    mov eax , SYS_WRITE
-    mov edi , STDOUT
-    lea rsi , [nl]
-    mov edx , 1
-    syscall
+    PRINT STDOUT, nl, 1
     ; shortcut: 跟 flags.asm 一樣，stdout 短寫不重試
     cmp byte [chatting] , 0     ; 互動模式：回覆後空一行
     je .next_line
@@ -680,6 +761,7 @@ _start:
     jb .bad_reply               ; 無號比較：payload 至少要有 2 bytes 的錯誤碼
     movzx r12d , word [buf]     ; 錯誤碼，big-endian（例如 4 在線路上是 00 04）
     rol r12w , 8                ; 對調 2 個 byte → host 位元組序；r12 是 callee-saved，syscall 不會動它
+    call end_line               ; 回覆印到一半：先換行
 
     STYLE err_color, STDERR, sgr_red, SGR5
     mov eax , SYS_WRITE
@@ -778,6 +860,7 @@ _start:
 .skip:                          ; rsi = 訊息、edx = 長度
     mov r12 , rsi
     mov r15d , edx
+    call end_line
     STYLE err_color, STDERR, sgr_red, SGR5
     mov eax , SYS_WRITE
     mov edi , STDERR

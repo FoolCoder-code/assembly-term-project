@@ -809,7 +809,7 @@ def last(text=b""):
     ([piece(b"he"), piece(b"llo"), last(LAST_USAGE)], b"hello" + LAST_USAGE, b"hello"),
     ([piece(b"hi"), last()], b"hi", b"hi"),
     ([piece(b"a\n"), piece(b"b"), last()], b"a\nb", b"a\nb"),
-    ([last(LAST_USAGE)], LAST_USAGE[1:], b""),
+    ([last(LAST_USAGE)], LAST_USAGE, b""),
 ], ids=["usage", "no-usage", "newlines", "usage-only"])
 def test_pieces_are_joined(relay_factory, parts, printed, stored):
     relay = relay_factory(parts, reply_frame(b"ok"))
