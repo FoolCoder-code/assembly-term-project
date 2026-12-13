@@ -9,6 +9,7 @@ extern tcp_listen
 extern tcp_accept
 extern tcp_connect_timeout
 extern tcp_set_timeouts
+extern tcp_set_deadline
 extern tcp_close
 extern send_all
 extern recv_some
@@ -31,6 +32,7 @@ REPLY_CAP   equ 1 << 20
 %ifndef CLIENT_RECV_S
 %define CLIENT_RECV_S    10
 %define CLIENT_SEND_S    10
+%define CLIENT_TOTAL_S   30      ; all reads from one client
 %define UPSTREAM_CONN_S  5
 %define UPSTREAM_SEND_S  10
 %define UPSTREAM_RECV_S  300     ; cold model load plus generation
@@ -173,6 +175,9 @@ serve:
     mov esi, CLIENT_RECV_S
     mov edx, CLIENT_SEND_S
     call tcp_set_timeouts
+    mov rdi, rbx
+    mov esi, CLIENT_TOTAL_S
+    call tcp_set_deadline
 
     mov rdi, rbx
     lea rsi, [request]
@@ -303,7 +308,7 @@ serve:
 
 ; The client may still be sending. Closing with unread data sends RST, which can
 ; destroy the ERR frame, so half-close and drain first.
-; shortcut: a client that trickles bytes holds the relay until the total deadline (#24) exists.
+; The total deadline also bounds this drain.
 .reject:
     mov rdi, rbx
     mov esi, TYPE_ERR

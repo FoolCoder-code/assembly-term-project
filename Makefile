@@ -54,7 +54,7 @@ $(BUILD)/relay: $(BUILD)/relay.o $(BUILD)/addr.o $(BUILD)/frame.o $(BUILD)/http.
 	$(LD) -o $@ $^
 
 # relay-fast: the same relay with 1-second timeouts, so the tests do not wait minutes.
-FAST := -DCLIENT_RECV_S=1 -DCLIENT_SEND_S=1 -DUPSTREAM_CONN_S=1 -DUPSTREAM_SEND_S=1 -DUPSTREAM_RECV_S=1
+FAST := -DCLIENT_RECV_S=1 -DCLIENT_SEND_S=1 -DCLIENT_TOTAL_S=2 -DUPSTREAM_CONN_S=1 -DUPSTREAM_SEND_S=1 -DUPSTREAM_RECV_S=1
 
 $(BUILD)/relay-fast.o: src/relay.asm | $(BUILD)
 	$(NASM) $(FAST) $< -o $@
