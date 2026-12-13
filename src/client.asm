@@ -39,6 +39,14 @@ global parse_addr:function  ; 公開給 ctypes 測試用（build/libclient.so）
 %%no:
 %endmacro
 
+; 有顏色才印控制序列：%1 = out_color 或 err_color、%2 = fd、%3 = 序列、%4 = 長度
+%macro STYLE 4
+    cmp byte [%1] , 0
+    je %%off
+    PRINT %2, %3, %4
+%%off:
+%endmacro
+
 ; 保存 callee-saved 暫存器。push 5 個，所以之後 call 別人時 stack 是對齊的
     %macro SAVE_REGS 0
         push rbx
@@ -121,6 +129,15 @@ banner_post:        db 10, "Send a message (/? for help)", 10, 10
 banner_post_len     equ $ - banner_post
 prompt:             db ">>> "
 prompt_len          equ $ - prompt
+no_color:           db "NO_COLOR="
+no_color_len        equ $ - no_color
+sgr_bold:           db 27, "[1m"
+sgr_dim:            db 27, "[2m"
+sgr_red:            db 27, "[31m"
+sgr_yellow:         db 27, "[33m"
+sgr_reset:          db 27, "[0m"
+SGR4                equ 4           ; "\e[1m"、"\e[2m"、"\e[0m" 的長度
+SGR5                equ 5           ; "\e[31m"、"\e[33m" 的長度
 msg_cleared:        db "history cleared", 10
 msg_cleared_len     equ $ - msg_cleared
 msg_dropped:        db "history full: dropped the oldest turns", 10
@@ -140,6 +157,9 @@ ip:     resd 1              ; parse_addr 寫入的 IP（host 位元組序）
 port:   resw 1              ; parse_addr 寫入的 port
 soft:   resd 1              ; token 上限換算成 bytes
 out_tty: resb 1             ; stdout 是不是終端機
+out_color: resb 1           ; 這個 stream 要不要上色
+err_color: resb 1
+stored: resq 1              ; 回覆去掉 usage 行之後的長度
 chatting: resb 1            ; stdin 和 stdout 都是終端機：有橫幅和提示符號
 err_tty: resb 1             ; stderr 是不是終端機
 rtype:  resb 1              ; frame_read 寫入收到的 type
@@ -324,6 +344,27 @@ fmt_uint:
 
 
 
+;print_part：把 buf[rdi, rdi+rsi) 印到 stdout；終端機上先去掉控制字元（原地改，只改這一段）
+print_part:
+    push rbx
+    lea rbx , [buf]
+    add rbx , rdi
+    cmp byte [out_tty] , 0
+    je .write
+    mov rdi , rbx
+    mov rdx , rbx
+    call term_sanitize wrt ..plt
+    mov rsi , rax
+.write:
+    mov rdx , rsi
+    mov rsi , rbx
+    mov eax , SYS_WRITE
+    mov edi , STDOUT
+    syscall
+    pop rbx
+    ret
+
+
 ;strip_usage 對照表（只在 client.asm 內部用）
 ;參數      暫存器   意思
 ;buf       rdi      回覆的內容
@@ -408,6 +449,29 @@ _start:
     mov edi , STDERR
     call term_is_tty wrt ..plt
     mov [err_tty] , al
+    ; NO_COLOR 有設而且不是空的 → 全部不上色。envp 在 argv 後面
+    mov rax , [rsp]
+    lea rbx , [rsp + rax*8 + 16]    ; envp[0]
+.env:
+    mov rsi , [rbx]
+    test rsi , rsi
+    jz .color_on
+    lea rdi , [no_color]
+    mov ecx , no_color_len
+    repe cmpsb                  ; 遇到第一個不同就停，不會讀超過字串結尾的 0
+    jne .env_next
+    cmp byte [rsi] , 0
+    jne .color_done             ; 有值：保持 0
+.env_next:
+    add rbx , 8
+    jmp .env
+.color_on:
+    mov al , [out_tty]
+    mov [out_color] , al
+    mov al , [err_tty]
+    mov [err_color] , al
+.color_done:
+
     mov edi , STDIN
     call term_is_tty wrt ..plt
     and al , [out_tty]
@@ -437,7 +501,9 @@ _start:
 .next_line:
     cmp byte [chatting] , 0
     je .read
+    STYLE out_color, STDOUT, sgr_bold, SGR4
     PRINT STDOUT, prompt, prompt_len
+    STYLE out_color, STDOUT, sgr_reset, SGR4
 .read:
     lea rdi , [buf]
     mov rsi , BUF_SIZE          ; 65537：多 1 byte 給剛好 65536 bytes 那一行的 '\n'
@@ -482,11 +548,9 @@ _start:
 .fits:
     test r12d , r12d
     jz .append
-    mov eax , SYS_WRITE
-    mov edi , STDERR
-    lea rsi , [msg_dropped]
-    mov edx , msg_dropped_len
-    syscall
+    STYLE err_color, STDERR, sgr_yellow, SGR5
+    PRINT STDERR, msg_dropped, msg_dropped_len
+    STYLE err_color, STDERR, sgr_reset, SGR4
 .append:
     lea rdi , [hist]
     mov rsi , r13
@@ -542,6 +606,7 @@ _start:
     lea rdi , [buf]
     mov rsi , r15
     call strip_usage            ; rax = 要存的長度
+    mov [stored] , rax
     mov r9 , rax
     lea rdi , [hist]
     mov rsi , r14
@@ -551,19 +616,32 @@ _start:
     call history_append wrt ..plt
     mov r13 , rax               ; 這一輪確定存下來了
 
-    cmp byte [out_tty] , 0      ; 終端機上去掉控制字元（ADR 0008）
-    je .print_reply
-    lea rdi , [buf]
+    ; 分兩段印：內文、usage 行（和它前面的換行）
+    xor r12d , r12d             ; 這一段的開頭
+    mov rdx , [stored]
+    cmp rdx , r15
+    je .rest                    ; 沒有 usage 行
+    mov esi , edx
+    xor edi , edi
+    call print_part
+    mov r12 , [stored]
+    test r12 , r12
+    jz .dim
+    PRINT STDOUT, nl, 1
+    inc r12                     ; 跳過換行本身
+.dim:
+    STYLE out_color, STDOUT, sgr_dim, SGR4
+    mov rdi , r12
     mov rsi , r15
-    mov rdx , rdi
-    call term_sanitize wrt ..plt
-    mov r15 , rax
-.print_reply:
-    mov eax , SYS_WRITE
-    mov edi , STDOUT
-    lea rsi , [buf]
-    mov rdx , r15
-    syscall
+    sub rsi , r12
+    call print_part
+    STYLE out_color, STDOUT, sgr_reset, SGR4
+    jmp .reply_end
+.rest:
+    xor edi , edi
+    mov rsi , r15
+    call print_part
+.reply_end:
     mov eax , SYS_WRITE
     mov edi , STDOUT
     lea rsi , [nl]
@@ -580,9 +658,10 @@ _start:
     mov esi , HIST_CAP
     call history_init wrt ..plt
     mov r13 , rax
-    lea rsi , [msg_cleared]
-    mov edx , msg_cleared_len
-    jmp .skip                   ; 印提示，讀下一行
+    STYLE err_color, STDERR, sgr_yellow, SGR5
+    PRINT STDERR, msg_cleared, msg_cleared_len
+    STYLE err_color, STDERR, sgr_reset, SGR4
+    jmp .next_line
 .help:
     PRINT STDOUT, msg_help, msg_help_len
     jmp .next_line
@@ -594,6 +673,7 @@ _start:
     movzx r12d , word [buf]     ; 錯誤碼，big-endian（例如 4 在線路上是 00 04）
     rol r12w , 8                ; 對調 2 個 byte → host 位元組序；r12 是 callee-saved，syscall 不會動它
 
+    STYLE err_color, STDERR, sgr_red, SGR5
     mov eax , SYS_WRITE
     mov edi , STDERR
     lea rsi , [msg_relay_err]
@@ -636,6 +716,7 @@ _start:
     lea rsi , [nl]
     mov edx , 1
     syscall
+    STYLE err_color, STDERR, sgr_reset, SGR4
     jmp .next_line
 
     ; ---- 出口：每個 label 只放好 rsi = 訊息、edx = 長度、r14d = 結束碼，再跳 .die ----
@@ -686,10 +767,16 @@ _start:
 .bad_reply:                     ; 連線已經關了，不能再 close
     lea rsi , [msg_bad_reply]
     mov edx , msg_bad_reply_len
-.skip:
+.skip:                          ; rsi = 訊息、edx = 長度
+    mov r12 , rsi
+    mov r15d , edx
+    STYLE err_color, STDERR, sgr_red, SGR5
     mov eax , SYS_WRITE
     mov edi , STDERR
+    mov rsi , r12
+    mov edx , r15d
     syscall
+    STYLE err_color, STDERR, sgr_reset, SGR4
     jmp .next_line
 
 
