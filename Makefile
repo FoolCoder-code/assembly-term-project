@@ -52,14 +52,14 @@ $(BUILD)/libjson.so: $(BUILD)/json.o
 	$(LD) -shared -o $@ $^
 
 # libhttp.so: http 模組，會呼叫 json_escape/json_unescape 與 recv_some，所以一起連 json.o 與 tcp.o。
-$(BUILD)/libhttp.so: $(BUILD)/http.o $(BUILD)/json.o $(BUILD)/tcp.o
+$(BUILD)/libhttp.so: $(BUILD)/http.o $(BUILD)/history.o $(BUILD)/json.o $(BUILD)/tcp.o
 	$(LD) -shared -o $@ $^
 
 # libaddr.so: the IP:port parser for the Python tests.
 $(BUILD)/libaddr.so: $(BUILD)/addr.o
 	$(LD) -shared -o $@ $^
 
-$(BUILD)/relay: $(BUILD)/relay.o $(BUILD)/addr.o $(BUILD)/frame.o $(BUILD)/http.o $(BUILD)/json.o $(BUILD)/tcp.o
+$(BUILD)/relay: $(BUILD)/relay.o $(BUILD)/addr.o $(BUILD)/frame.o $(BUILD)/http.o $(BUILD)/history.o $(BUILD)/json.o $(BUILD)/tcp.o
 	$(LD) -o $@ $^
 
 # relay-fast: the same relay with 1-second timeouts, so the tests do not wait minutes.
@@ -68,7 +68,7 @@ FAST := -DCLIENT_RECV_S=1 -DCLIENT_SEND_S=1 -DCLIENT_TOTAL_S=2 -DUPSTREAM_CONN_S
 $(BUILD)/relay-fast.o: src/relay.asm | $(BUILD)
 	$(NASM) $(FAST) $< -o $@
 
-$(BUILD)/relay-fast: $(BUILD)/relay-fast.o $(BUILD)/addr.o $(BUILD)/frame.o $(BUILD)/http.o $(BUILD)/json.o $(BUILD)/tcp.o
+$(BUILD)/relay-fast: $(BUILD)/relay-fast.o $(BUILD)/addr.o $(BUILD)/frame.o $(BUILD)/http.o $(BUILD)/history.o $(BUILD)/json.o $(BUILD)/tcp.o
 	$(LD) -o $@ $^
 
 # libhistory.so: the history buffer for the Python tests.

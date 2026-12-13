@@ -2,6 +2,8 @@
 ; Errors: -1 malformed, -2 buffer too small, -3 status not 200, -4 reply larger than buffer; socket errors are -errno.
 ; http_build_request(dst, cap, host, host_len, body, body_len)      -> bytes written
 ; http_build_chat_body(dst, cap, model, model_len, text, text_len)  -> bytes written (text is JSON-escaped)
+; http_build_history_body(dst, cap, model, model_len, history, len)  -> bytes written (ADR 0005 payload)
+;   -1 if the history is malformed, -2 if dst is too small. Worst case under 7 bytes per history byte.
 ; http_read_reply(fd, buf, cap)                                      -> bytes read until EOF
 ; http_extract_content(src, len, dst, cap)                           -> bytes of unescaped "content"
 ; http_format_usage(src, len, dst, cap)                              -> bytes of the usage line, 0 if none or no room
@@ -10,9 +12,11 @@ default rel
 extern json_escape
 extern json_unescape
 extern recv_some
+extern history_next
 
 global http_build_request:function
 global http_build_chat_body:function
+global http_build_history_body:function
 global http_read_reply:function
 global http_extract_content:function
 global http_format_usage:function
@@ -30,6 +34,17 @@ chat_pre2:      db '","stream":false,"messages":[{"role":"user","content":"'
 chat_pre2_len   equ $ - chat_pre2
 chat_post:      db '"}]}'
 chat_post_len   equ $ - chat_post
+hist_mid:       db '","stream":false,"messages":['
+hist_mid_len    equ $ - hist_mid
+msg_user:       db '{"role":"user","content":"'
+msg_user_len    equ $ - msg_user
+msg_asst:       db '{"role":"assistant","content":"'
+msg_asst_len    equ $ - msg_asst
+msg_end:        db '"}'
+msg_end_len     equ $ - msg_end
+comma:          db ','
+hist_end:       db ']}'
+hist_end_len    equ $ - hist_end
 content_key:    db '"content":'
 content_key_len equ $ - content_key
 usage_key:      db '"usage":'
@@ -183,6 +198,85 @@ http_build_chat_body:
     pop r12
     pop rbx
     add rsp, 8
+    ret
+
+; http_build_history_body: rdi=dst rsi=cap rdx=model rcx=model_len r8=history r9=history_len
+%macro PUT 2                    ; %1 = address, %2 = length
+    lea rsi, [%1]
+    mov edx, %2
+    call put_bytes
+    test rax, rax
+    js .hb_out
+%endmacro
+
+http_build_history_body:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24                  ; [rsp] text, [rsp+8] text length, [rsp+16] role
+
+    mov rbx, rdi                 ; cursor
+    mov r12, rdi                 ; start
+    lea r13, [rdi + rsi]         ; end
+    mov r14, r8                  ; history
+    mov r15, r9
+    mov rbp, rdx                 ; model, until it is written
+    mov [rsp], rcx
+
+    PUT chat_pre1, chat_pre1_len
+    mov rsi, rbp
+    mov rdx, [rsp]
+    call escape_into
+    test rax, rax
+    js .hb_out
+    PUT hist_mid, hist_mid_len
+
+    xor ebp, ebp                 ; history offset
+.turn:
+    mov rdi, r14
+    mov rsi, r15
+    mov rdx, rbp
+    lea rcx, [rsp + 16]
+    mov r8, rsp
+    lea r9, [rsp + 8]
+    call history_next wrt ..plt
+    test rax, rax
+    js .hb_out                   ; -1 malformed
+    jz .turns_done
+    test rbp, rbp                ; a comma before every turn but the first
+    mov rbp, rax
+    jz .open
+    PUT comma, 1
+.open:
+    cmp byte [rsp + 16], 1
+    jne .assistant
+    PUT msg_user, msg_user_len
+    jmp .content
+.assistant:
+    PUT msg_asst, msg_asst_len
+.content:
+    mov rsi, [rsp]
+    mov rdx, [rsp + 8]
+    call escape_into
+    test rax, rax
+    js .hb_out
+    PUT msg_end, msg_end_len
+    jmp .turn
+.turns_done:
+    PUT hist_end, hist_end_len
+    mov rax, rbx
+    sub rax, r12
+.hb_out:
+    add rsp, 24
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
     ret
 
 ; put_bytes: copy rdx bytes from rsi to the cursor rbx; end in r13. Returns 0 or -2.
