@@ -576,3 +576,19 @@ def test_connections_over_the_child_limit_wait(relay):
         c.close()
     wait_for_children(p, 0)
     assert exchange(port, ask()) == (RESPONSE, b"ok")
+
+
+def test_clients_that_connect_together_share_the_wait(relay):
+    port, llama, _ = relay(http_reply("ok"), delay=1)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(exchange(port, ask())))
+               for _ in range(5)]
+    with socket.create_connection(("127.0.0.1", port), timeout=10):  # and one that stalls
+        started = time.time()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        took = time.time() - started
+    assert results == [(RESPONSE, b"ok")] * 5
+    assert took < 2.5, took  # one reply time, not five
