@@ -58,7 +58,7 @@ A receiver that rejects a frame sends an ERR frame and closes the connection.
 
 | Code | Meaning |
 |---|---|
-| 1 | Malformed header |
+| 1 | Malformed header or request ([ADR 0005](0005-conversation-history.md)) |
 | 2 | Payload too large |
 | 3 | Upstream connection failed |
 | 4 | Upstream returned a status other than 200 |

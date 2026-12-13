@@ -63,6 +63,7 @@ ERR_TIMEOUT   equ 6
 
 section .rodata
 ERR_MSG err_header,   ERR_HEADER,    "malformed header"
+ERR_MSG err_request,  ERR_HEADER,    "malformed request"
 ERR_MSG err_large,    ERR_TOO_LARGE, "payload too large"
 ERR_MSG err_connect,  ERR_CONNECT,   "upstream connection failed"
 ERR_MSG err_status,   ERR_UPSTREAM,  "upstream status not 200"
@@ -214,13 +215,13 @@ serve:
     lea r9, [turn_len]
     call history_next
     test rax, rax
-    js .bad_header
+    js .bad_request
     jz .checked
     mov r13, rax
     jmp .check_turn
 .checked:
     cmp byte [role], ROLE_USER  ; the last turn is the new line
-    jne .bad_header
+    jne .bad_request
 
     lea rdi, [body]
     mov esi, BODY_CAP
@@ -311,6 +312,10 @@ serve:
 .bad_header:
     lea rcx, [err_header]
     mov r8d, err_header_len
+    jmp .reject
+.bad_request:
+    lea rcx, [err_request]
+    mov r8d, err_request_len
     jmp .reject
 .too_large:
     lea rcx, [err_large]
