@@ -537,3 +537,22 @@ def test_a_failed_fork_closes_the_connection_and_the_relay_stays(relay):
         with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
             assert c.recv(100) == b""
     assert p.poll() is None and llama.requests == []
+
+
+def children(p):
+    """PIDs of the relay's children, zombies included."""
+    return pathlib.Path(f"/proc/{p.pid}/task/{p.pid}/children").read_text().split()
+
+
+def wait_for_children(p, n):
+    deadline = time.time() + 5
+    while len(children(p)) != n:
+        assert time.time() < deadline, children(p)
+        time.sleep(0.02)
+
+
+def test_no_zombies_after_many_connections(relay):
+    port, _, p = relay(http_reply("ok"))
+    for _ in range(50):
+        assert exchange(port, ask()) == (RESPONSE, b"ok")
+    wait_for_children(p, 0)  # without another connection to wake the relay
