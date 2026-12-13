@@ -22,7 +22,8 @@ def chat():
 
     def start(turns=1, columns=80):
         relay = FakeRelay(*[make_frame(RESPONSE, 0, b"ok")] * turns)
-        s = Session([CLIENT_BIN, relay.addr], env={"NO_COLOR": "1"})
+        s = Session([CLIENT_BIN, relay.addr], tty=("stdin", "stdout", "stderr"),
+                    env={"NO_COLOR": "1"})
         fcntl.ioctl(s.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
         opened.append((s, relay))
         s.expect(PROMPT)
@@ -134,10 +135,10 @@ def mode(s):
 def test_the_terminal_settings_are_restored(chat, quit_keys):
     s, _ = chat()
     normal = termios.ICANON | termios.ECHO | termios.ISIG
-    s.send(b"x\x7f")
+    s.send(b"x")
     s.expect(b"x")
     assert mode(s) == 0                   # raw while a line is typed
-    s.send(quit_keys)
+    s.send(b"\x7f" + quit_keys)
     assert s.proc.wait(5) == 0
     assert mode(s) == normal
 

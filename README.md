@@ -2,7 +2,7 @@
 
 A school term project: a terminal chat client and a relay, both written in x86-64 NASM with raw Linux syscalls and no libc. The client sends each line to the relay. The relay asks a llama-swap service for a reply and sends it back.
 
-The client keeps the conversation history and sends it with each line ([ADR 0005](docs/adr/0005-conversation-history.md)). When the history no longer fits in one frame, the client drops the oldest turns and says so. Type `/clear` to empty the history, `/?` for the other commands.
+The client keeps the conversation history and sends it with each line ([ADR 0005](docs/adr/0005-conversation-history.md)). When the history no longer fits in one frame, the client drops the oldest turns and says so. Type `/clear` to empty the history, `/?` for the other commands. In a terminal the arrow keys edit the line and recall earlier ones.
 
 `client IP:PORT MAX_TOKENS` also trims the history to about MAX_TOKENS tokens. There is no tokenizer, so the client counts 3 bytes of history as one token.
 

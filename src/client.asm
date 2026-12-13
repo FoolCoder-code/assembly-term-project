@@ -14,6 +14,7 @@ extern history_drop_first   ; history.asm
 extern term_is_tty          ; term.asm
 extern term_sanitize        ; term.asm
 extern term_wait            ; term.asm
+extern line_edit            ; lineedit.asm
 
 global _start               ; 程式進入點，ld 會找這個名字
 global parse_addr:function  ; 公開給 ctypes 測試用（build/libclient.so）
@@ -128,11 +129,8 @@ banner_pre:         db "Relay at "
 banner_pre_len      equ $ - banner_pre
 banner_post:        db 10, "Send a message (/? for help)", 10, 10
 banner_post_len     equ $ - banner_post
-prompt:             db ">>> "
-prompt_len          equ $ - prompt
 no_color:           db "NO_COLOR="
 no_color_len        equ $ - no_color
-sgr_bold:           db 27, "[1m"
 sgr_dim:            db 27, "[2m"
 sgr_red:            db 27, "[31m"
 sgr_yellow:         db 27, "[33m"
@@ -500,15 +498,16 @@ _start:
 
     ; ---- 3. 讀一行 ----
 .next_line:
-    cmp byte [chatting] , 0
-    je .read
-    STYLE out_color, STDOUT, sgr_bold, SGR4
-    PRINT STDOUT, prompt, prompt_len
-    STYLE out_color, STDOUT, sgr_reset, SGR4
-.read:
     lea rdi , [buf]
     mov rsi , BUF_SIZE          ; 65537：多 1 byte 給剛好 65536 bytes 那一行的 '\n'
+    cmp byte [chatting] , 0
+    je .read
+    movzx edx , byte [out_color]
+    call line_edit wrt ..plt    ; 終端機：可以編輯的一行，回傳值同 read_line
+    jmp .got_line
+.read:
     call read_line
+.got_line:
     cmp rax , -1
     je .bye                     ; EOF → exit 0
     cmp rax , -2
