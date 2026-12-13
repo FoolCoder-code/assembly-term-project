@@ -453,3 +453,27 @@ def test_client_remembers_the_first_turn(relay):
     body = llama.requests[-1].partition(b"\r\n\r\n")[2]
     assert [(m["role"], m["content"]) for m in json.loads(body)["messages"]] == \
         [("user", "我叫小明"), ("assistant", "好"), ("user", "我叫什麼？")]
+
+
+def sent_messages(request):
+    body = request.partition(b"\r\n\r\n")[2]
+    return [(m["role"], m["content"]) for m in json.loads(body)["messages"]]
+
+
+def test_usage_line_does_not_reach_the_model(relay):
+    usage = b'"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3},"choices"'
+    port, llama, _ = relay(http_reply("ok").replace(b'"choices"', usage))
+    r = run_client(port, b"one\ntwo\n")
+    assert r.stdout == b"ok\n[tokens: prompt 1, completion 2, total 3]\n" * 2
+    assert sent_messages(llama.requests[1]) == [("user", "one"), ("assistant", "ok"), ("user", "two")]
+
+
+def test_client_full_history_drops_the_oldest_turn(relay):
+    reply = "x" * 30000
+    port, llama, _ = relay(http_reply(reply))
+    lines = [c * 10000 for c in "abc"]
+    r = run_client(port, "".join(line + "\n" for line in lines).encode())
+    assert (r.returncode, r.stdout) == (0, (reply + "\n").encode() * 3)
+    assert r.stderr == b"history full: dropped the oldest turns\n"
+    assert sent_messages(llama.requests[2]) == \
+        [("user", lines[1]), ("assistant", reply), ("user", lines[2])]
