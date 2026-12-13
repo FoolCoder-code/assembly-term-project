@@ -32,6 +32,9 @@ def lib():
     # long http_extract_content(const char *src, size_t len, char *dst, size_t cap)
     l.http_extract_content.argtypes = [vp, sz, vp, sz]
     l.http_extract_content.restype = lo
+    # long http_format_usage(const char *src, size_t len, char *dst, size_t cap)
+    l.http_format_usage.argtypes = [vp, sz, vp, sz]
+    l.http_format_usage.restype = lo
     l.tcp_connect.argtypes = [ctypes.c_uint32, ctypes.c_uint16]
     l.tcp_connect.restype = lo
     l.send_all.argtypes = [lo, vp, sz]
@@ -259,3 +262,53 @@ def test_full_exchange_with_fake_server(lib):
     assert text == "pong 中".encode("utf-8")
     assert bytes(received).startswith(b"POST /v1/chat/completions HTTP/1.0\r\n")
     assert json.loads(bytes(received).partition(b"\r\n\r\n")[2])["messages"][0]["content"] == "ping 中"
+
+
+# --- token usage line ---
+
+CAPTURED = ROOT / "tests" / "fixtures" / "llama_reply.http"
+
+
+def usage_line(lib, reply, cap=256):
+    buf = ctypes.create_string_buffer(cap + 1)
+    n = lib.http_format_usage(reply, len(reply), ctypes.addressof(buf), cap)
+    assert 0 <= n <= cap
+    assert buf.raw[cap] == 0  # nothing written past cap
+    return buf.raw[:n]
+
+
+def reply_with(body: bytes) -> bytes:
+    return b"HTTP/1.0 200 OK\r\n\r\n" + body
+
+
+def test_usage_line_from_the_captured_reply(lib):
+    assert usage_line(lib, CAPTURED.read_bytes()) == \
+        b"\n[tokens: prompt 23, completion 47, total 70]"
+
+
+def test_usage_line_without_spaces(lib):
+    body = b'{"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}'
+    assert usage_line(lib, reply_with(body)) == b"\n[tokens: prompt 1, completion 2, total 3]"
+
+
+@pytest.mark.parametrize("body", [
+    b'{"choices":[]}',                                              # no usage
+    b'{"usage": null}',
+    b'{"usage": {}}',
+    b'{"usage": {"prompt_tokens": 1, "completion_tokens": 2}}',     # total missing
+    b'{"usage": {"prompt_tokens": "1", "completion_tokens": 2, "total_tokens": 3}}',
+    b'{"usage": {"prompt_tokens": ',                                # cut off
+    b'{"usage":',
+    b"",
+    # the key inside a string is escaped, so it must not match
+    b'{"content": "\\"usage\\": {\\"prompt_tokens\\": 9}"}',
+])
+def test_no_usage_line(lib, body):
+    assert usage_line(lib, reply_with(body)) == b""
+
+
+def test_usage_line_that_does_not_fit_is_dropped(lib):
+    full = usage_line(lib, CAPTURED.read_bytes())
+    assert usage_line(lib, CAPTURED.read_bytes(), cap=len(full)) == full
+    for cap in (0, 1, len(full) - 1):
+        assert usage_line(lib, CAPTURED.read_bytes(), cap=cap) == b""
