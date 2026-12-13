@@ -231,7 +231,8 @@ def test_every_turn_reaches_the_model(relay):
         "role-3", "cut-off", "junk-after"])
 def test_bad_history_is_err_1(relay, payload):
     port, llama, _ = relay(http_reply("ok"))
-    assert err_code(exchange(port, frame(REQUEST, payload))) == 1
+    reply = exchange(port, frame(REQUEST, payload))
+    assert (err_code(reply), reply[1][2:]) == (1, b"malformed request")
     assert llama.requests == []
     assert exchange(port, ask()) == (RESPONSE, b"ok")
 
