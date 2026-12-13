@@ -2,11 +2,88 @@
 
 A school term project: a terminal chat client and a relay, both written in x86-64 NASM with raw Linux syscalls and no libc. The client sends each line to the relay. The relay asks a llama-swap service for a reply and sends it back.
 
-The client keeps the conversation history and sends it with each line ([ADR 0005](docs/adr/0005-conversation-history.md)). When the history no longer fits in one frame, the client drops the oldest turns and says so. Type `/clear` to empty the history, `/?` for the other commands. In a terminal the arrow keys edit the line and recall earlier ones.
+## Requirements
 
-The relay logs one line per request to stderr, without the message text.
+Linux on x86-64, with `nasm`, `ld` (binutils) and `make`. The tests also need Python 3.
 
-`client IP:PORT MAX_TOKENS` also trims the history to about MAX_TOKENS tokens. There is no tokenizer, so the client counts 3 bytes of history as one token.
+## Build and test
+
+```bash
+make
+```
+
+Set up Python once for the tests:
+
+```bash
+python -m venv .venv
+```
+
+```bash
+.venv/bin/pip install -r requirements.txt
+```
+
+```bash
+make test
+```
+
+## Run the relay
+
+```bash
+build/relay 0.0.0.0:9000 127.0.0.1:8100 your-model-name
+```
+
+| Argument | Meaning |
+|---|---|
+| `0.0.0.0:9000` | Address and port the relay listens on |
+| `127.0.0.1:8100` | Address and port of llama-swap |
+| `your-model-name` | Model name sent to llama-swap, at most 256 bytes |
+
+Addresses are IPv4 numbers. There is no name lookup. The relay exits with status 2 for bad arguments and 1 when it cannot listen. It logs one line per request to stderr, without the message text.
+
+The relay has no authentication and no encryption. Listen only on a network you trust, such as your Tailscale network.
+
+### On the home server
+
+Run the relay on the machine that runs llama-swap. To update it, pull, build, stop the old relay and start it again:
+
+```bash
+git pull
+```
+
+```bash
+make
+```
+
+```bash
+build/relay 0.0.0.0:9000 127.0.0.1:8100 your-model-name
+```
+
+## Run the client
+
+```bash
+build/client 127.0.0.1:9000
+```
+
+Replace `127.0.0.1` with the relay's IPv4 address, for example its Tailscale address.
+
+| Argument | Meaning |
+|---|---|
+| `IP:PORT` | The relay |
+| `MAX_TOKENS` | Optional, 1 to 1000000. Trim the history to about this many tokens. There is no tokenizer: 3 bytes of history count as one token. |
+
+Type a line and press Enter. The client sends the conversation so far with each line ([ADR 0005](docs/adr/0005-conversation-history.md)). When the history no longer fits in one frame, it drops the oldest turns and says so.
+
+| Command | Effect |
+|---|---|
+| `/clear` | Forget the conversation |
+| `/bye`, or Ctrl-D | Exit |
+| `/?`, `/help` | List the commands |
+
+The arrow keys edit the line and recall earlier ones. The client also reads piped input, one line per turn:
+
+```bash
+echo "What is a syscall?" | build/client 127.0.0.1:9000
+```
 
 ## Documentation
 
@@ -14,6 +91,9 @@ The relay logs one line per request to stderr, without the message text.
 - [Frame protocol](docs/adr/0001-frame-protocol.md)
 - [Client and relay](docs/adr/0002-client-and-relay.md)
 - [Relay to llama-swap](docs/adr/0003-relay-to-llama-swap.md)
+- [Conversation history](docs/adr/0005-conversation-history.md)
+- [Terminal interface](docs/adr/0008-terminal-interface.md)
+- [Contributing](CONTRIBUTING.md)
 - [Glossary](GLOSSARY.md)
 
 ## Repository layout
