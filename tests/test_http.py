@@ -4,6 +4,7 @@ import pathlib
 import socket
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -36,6 +37,16 @@ def lib():
     #                              const uint8_t *history, size_t history_len)
     l.http_build_history_body.argtypes = [vp, sz, vp, sz, vp, sz]
     l.http_build_history_body.restype = lo
+    if hasattr(l, "http_sse_line"):
+        # long http_read_line(long fd, char *buf, size_t cap, size_t state[2], char **line)
+        l.http_read_line.argtypes = [lo, vp, sz, ctypes.POINTER(sz), ctypes.POINTER(vp)]
+        l.http_read_line.restype = lo
+        # long http_check_status(const char *line, size_t len)
+        l.http_check_status.argtypes = [vp, sz]
+        l.http_check_status.restype = lo
+        # long http_sse_line(const char *line, size_t len, char *dst, size_t cap)
+        l.http_sse_line.argtypes = [vp, sz, vp, sz]
+        l.http_sse_line.restype = lo
     l.tcp_connect.argtypes = [ctypes.c_uint32, ctypes.c_uint16]
     l.tcp_connect.restype = lo
     l.send_all.argtypes = [lo, vp, sz]
@@ -346,3 +357,136 @@ def test_largest_history_of_empty_turns_grows_under_seven_times(lib):
     count = (65536 - 1) // 5  # the most records one frame can carry
     rc, body = build_history_body(lib, history(*[(2, b"")] * count), cap=7 * 65536)
     assert rc == len(body) and len(json.loads(body)["messages"]) == count
+
+
+# --- streamed reply (ADR 0010) ---
+
+STREAM = ROOT / "tests" / "fixtures" / "llama_stream.http"
+SSE_DONE, LINE_TOO_LONG, STREAM_END = -5, -4, -7
+
+
+class Lines:
+    def __init__(self, lib, sock, cap=4096):
+        self.lib, self.sock, self.cap = lib, sock, cap
+        self.buf = ctypes.create_string_buffer(cap)
+        self.state = (ctypes.c_size_t * 2)()
+        self.line = ctypes.c_void_p()
+
+    def next(self):
+        n = self.lib.http_read_line(self.sock.fileno(), self.buf, self.cap, self.state,
+                                    ctypes.byref(self.line))
+        return n if n < 0 else ctypes.string_at(self.line, n)
+
+
+def test_read_line_splits_on_newlines_with_or_without_cr(lib):
+    a, b = socket.socketpair()
+    with a, b:
+        a.sendall(b"one\r\ntwo\n\nlast")
+        a.close()
+        r = Lines(lib, b)
+        assert [r.next() for _ in range(4)] == [b"one", b"two", b"", STREAM_END]
+
+
+def test_read_line_joins_a_line_split_across_two_receives(lib):
+    a, b = socket.socketpair()
+    with a, b:
+        def feed():
+            a.sendall(b"data: {\"con")
+            time.sleep(0.1)
+            a.sendall(b"tent\": 1}\n")
+
+        threading.Thread(target=feed).start()
+        assert Lines(lib, b).next() == b'data: {"content": 1}'
+
+
+def test_read_line_reuses_the_buffer_for_a_long_stream(lib):
+    a, b = socket.socketpair()
+    with a, b:
+        lines = [bytes([97 + i % 26]) * (i % 30) for i in range(200)]
+        a.sendall(b"".join(line + b"\n" for line in lines))
+        a.close()
+        r = Lines(lib, b, cap=32)
+        assert [r.next() for _ in range(200)] == lines
+
+
+def test_read_line_longer_than_the_buffer(lib):
+    a, b = socket.socketpair()
+    with a, b:
+        a.sendall(b"x" * 40 + b"\n")
+        assert Lines(lib, b, cap=32).next() == LINE_TOO_LONG
+
+
+@pytest.mark.parametrize("line,want", [
+    (b"HTTP/1.0 200 OK", 0), (b"HTTP/1.1 200 OK", 0),
+    (b"HTTP/1.0 500 Internal Server Error", ERR_STATUS),
+    (b"HTTP/1.0", ERR_MALFORMED), (b"nope nope nope", ERR_MALFORMED), (b"", ERR_MALFORMED),
+])
+def test_check_status(lib, line, want):
+    assert lib.http_check_status(line, len(line)) == want
+
+
+def sse(lib, line, cap=4096):
+    buf = ctypes.create_string_buffer(cap + 1)
+    n = lib.http_sse_line(line, len(line), ctypes.addressof(buf), cap)
+    assert n <= cap and buf.raw[cap] == 0
+    return n if n < 0 else buf.raw[:n]
+
+
+def event(delta):
+    return b"data: " + json.dumps({"choices": [{"delta": delta}]}, ensure_ascii=False).encode()
+
+
+def test_sse_content_delta_is_unescaped(lib):
+    assert sse(lib, event({"content": 'a "b" \\ \n 中'})) == 'a "b" \\ \n 中'.encode()
+    assert sse(lib, b'data:{"choices":[{"delta":{"content":"\\u4e2d"}}]}') == "中".encode()
+
+
+@pytest.mark.parametrize("line", [
+    b"", b": keep-alive", b"event: message",
+    event({"role": "assistant", "content": ""}), event({}), event({"content": None}),
+    event({"reasoning_content": "secret thought"}),
+    event({"reasoning_content": 'say "content": "x"'}),
+    b'data: {"choices": [], "usage": {"total_tokens": 3}}',
+])
+def test_sse_line_without_text(lib, line):
+    assert sse(lib, line) == b""
+
+
+def test_sse_done(lib):
+    assert sse(lib, b"data: [DONE]") == SSE_DONE
+    assert sse(lib, b"data:[DONE]") == SSE_DONE
+
+
+@pytest.mark.parametrize("line", [
+    b"data: ", b"data: hello", b'data: {"choices"', b'data: {"content": 5}',
+    b'data: {"content": "open}', b'data: {"content": "\\q"}',
+])
+def test_sse_malformed_line(lib, line):
+    assert sse(lib, line) == ERR_MALFORMED
+
+
+def test_sse_text_that_does_not_fit(lib):
+    assert sse(lib, event({"content": "abcd"}), cap=4) == b"abcd"
+    assert sse(lib, event({"content": "abcd"}), cap=3) == ERR_TOO_SMALL
+
+
+def test_sse_captured_stream(lib):
+    head, _, body = STREAM.read_bytes().partition(b"\r\n\r\n")
+    a, b = socket.socketpair()
+    with a, b:
+        threading.Thread(target=lambda: (a.sendall(head + b"\r\n\r\n" + body), a.close())).start()
+        r = Lines(lib, b)
+        status = r.next()
+        assert lib.http_check_status(status, len(status)) == 0
+        while r.next() != b"":
+            pass
+        text, results, usage = b"", [], b""
+        while (line := r.next()) != STREAM_END:
+            got = sse(lib, line)
+            results.append(got)
+            if isinstance(got, bytes):
+                text += got
+            usage = usage_line(lib, line) or usage
+    assert text == "你好，很高興認識你！".encode()
+    assert [r for r in results if isinstance(r, int)] == [SSE_DONE]
+    assert usage == b"\n[tokens: prompt 32, completion 74, total 106]"
