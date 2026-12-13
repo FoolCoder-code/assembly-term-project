@@ -1,6 +1,6 @@
 # 0005: Conversation history
 
-Status: accepted. The client sends only the new line until its conversation loop is built.
+Status: accepted.
 
 ## Context
 

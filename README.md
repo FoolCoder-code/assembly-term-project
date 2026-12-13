@@ -1,8 +1,8 @@
 # assembly-term-project
 
-A school term project: a terminal chat client and a relay, both written in x86-64 NASM with raw Linux syscalls and no libc. The client sends one line to the relay. The relay asks a llama-swap service for a reply and sends it back.
+A school term project: a terminal chat client and a relay, both written in x86-64 NASM with raw Linux syscalls and no libc. The client sends each line to the relay. The relay asks a llama-swap service for a reply and sends it back.
 
-The client keeps the conversation history and sends it with each line ([ADR 0005](docs/adr/0005-conversation-history.md)). The relay accepts the history; the client still sends only the new line.
+The client keeps the conversation history and sends it with each line ([ADR 0005](docs/adr/0005-conversation-history.md)). When the history no longer fits in one frame, the client drops the oldest turns and says so.
 
 ## Documentation
 

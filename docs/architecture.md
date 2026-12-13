@@ -66,7 +66,7 @@ Every length field that arrives over the network is checked before it is used. T
 | json | relay | Escape text, unescape JSON strings to UTF-8 |
 | http | relay | Build the request, read the response, extract `content` |
 | relay | relay | Accept a connection, run one exchange |
-| client | client | Read a line, send a frame, print the reply |
+| client | client | Chat loop: read a line, send the history, print and store the reply |
 
 ## Out of scope
 

@@ -1,4 +1,4 @@
-; 聊天 client：從 stdin 讀一行，用 REQUEST frame 送給 relay，印出回覆
+; 聊天 client：一行一輪，把對話紀錄用 REQUEST frame 送給 relay，印出回覆（ADR 0005）
 ; 用法：build/client IP:PORT
 default rel
 
@@ -9,6 +9,7 @@ extern frame_write          ; frame.asm
 extern frame_read           ; frame.asm
 extern history_init         ; history.asm
 extern history_append       ; history.asm
+extern history_drop_first   ; history.asm
 
 global _start               ; 程式進入點，ld 會找這個名字
 global parse_addr:function  ; 公開給 ctypes 測試用（build/libclient.so）
@@ -39,8 +40,12 @@ BUF_SIZE    equ FRAME_MAX + 1   ; 多 1 byte，剛好 65536 bytes 的一行後�
 OCTET_MAX   equ 255             ; IP 每一段的上限
 PORT_MAX    equ 65535
 NUM_SIZE    equ 5               ; fmt_uint 的 buffer：65535 最多 5 位數
+LINE_MAX    equ FRAME_MAX - 6   ; 扣掉 marker（1）和紀錄 header（5）
+HIST_CAP    equ 2 * FRAME_MAX + 5   ; 放得下一個滿的 REQUEST 再加一個滿的回覆
+RECORD_HDR  equ 5
 
 ROLE_USER   equ 1               ; history 的角色（ADR 0005）
+ROLE_ASSISTANT equ 2
 REQUEST     equ 1               ; frame type（ADR 0001）
 RESPONSE    equ 2
 ERR         equ 3
@@ -55,7 +60,6 @@ STDERR      equ 2
 EXIT_OK     equ 0
 EXIT_NET    equ 1
 EXIT_USAGE  equ 2
-EXIT_RELAY  equ 3               ; relay 回了 ERR frame
 
 
 ; ---- 錯誤訊息（印到 stderr；10 是換行 '\n'）----
@@ -72,6 +76,10 @@ msg_bad_reply:      db "bad reply from relay", 10
 msg_bad_reply_len   equ $ - msg_bad_reply
 msg_relay_err:      db "relay error "      ; 後面接錯誤碼，所以沒有換行
 msg_relay_err_len   equ $ - msg_relay_err
+msg_dropped:        db "history full: dropped the oldest turns", 10
+msg_dropped_len     equ $ - msg_dropped
+usage_head:         db "[tokens: "        ; relay 加在回覆最後一行（ADR 0003）
+usage_head_len      equ $ - usage_head
 msg_colon:          db ": "                ; 錯誤碼和訊息中間
 msg_colon_len       equ $ - msg_colon
 nl:                 db 10                  ; 單獨一個換行
@@ -80,7 +88,7 @@ nl:                 db 10                  ; 單獨一個換行
 ; ---- 執行時才寫入的 buffer（.bss 啟動時全部是 0）----
 section .bss
 buf:    resb BUF_SIZE       ; 送和收共用：先放讀到的一行，送完再拿來收回覆
-hist:   resb FRAME_MAX      ; REQUEST 的 payload：對話紀錄（ADR 0005）
+hist:   resb HIST_CAP       ; 對話紀錄，本身就是 REQUEST 的 payload（ADR 0005）
 ip:     resd 1              ; parse_addr 寫入的 IP（host 位元組序）
 port:   resw 1              ; parse_addr 寫入的 port
 rtype:  resb 1              ; frame_read 寫入收到的 type
@@ -182,8 +190,9 @@ parse_addr:
 ;buf       rdi      指標：讀進來的這一行寫到這裡（至少要有 cap 個 byte）
 ;cap       rsi      buffer 大小（值），傳 BUF_SIZE = 65537
 ;回傳 rax  意思
-;>= 0      這一行的長度（不含 '\n'，0 ~ 65536；0 = 空行或直接 EOF）
-;-2        太長：超過 65536 bytes 還沒遇到 '\n' 或 EOF
+;>= 0      這一行的長度（不含 '\n'，0 ~ 65536；0 = 空行）
+;-1        EOF，沒有下一行了
+;-2        太長：超過 65536 bytes 還沒遇到 '\n' 或 EOF；剩下的部分已經讀掉丟棄
 ;-4        讀取錯誤（read 回 < 0，而且不是 EINTR）
 read_line:                  ; leaf function（只有 syscall）：r8~r10 不會被 syscall 破壞，不用 push/pop
     mov r8 , rdi            ; r8 = buf 指標（rdi 等一下要放 read 的 fd，會被蓋掉）
@@ -202,7 +211,7 @@ read_line:                  ; leaf function（只有 syscall）：r8~r10 不會�
     cmp rax, -4             ; -EINTR（被訊號打斷，跟專案的 -4 無關，只是數字一樣）
     je .readStd             ; 重讀一次
     cmp rax, 0
-    je .done                ; = 0：EOF，沒有換行也算讀完一行
+    je .eof                 ; = 0：EOF
     jl .error               ; < 0：讀取錯誤
 
     cmp byte [r8+r10], 10   ; 剛讀到的是 '\n' 嗎？（中文的 UTF-8 每個 byte 都 >= 0x80，不會誤判）
@@ -210,10 +219,27 @@ read_line:                  ; leaf function（只有 syscall）：r8~r10 不會�
     inc r10                 ; got += 1
     jmp .while              ; 繼續讀
 
+    .eof:
+    test r10 , r10          ; 沒有換行但有內容，也算一行
+    jnz .done
+    mov rax , -1            ; 什麼都沒讀到：結束
+    ret
     .done:
     mov rax , r10           ; 回傳這一行的長度（0 ~ 65536）
     ret
-    .toolong:
+    .toolong:               ; 把這一行剩下的讀掉，不然會變成下一行
+    mov eax , SYS_READ
+    mov edi , STDIN
+    mov rsi , r8
+    mov edx , 1
+    syscall
+    cmp rax , -4            ; -EINTR
+    je .toolong
+    cmp rax , 0
+    jle .dropped            ; EOF 或錯誤：下一次 read_line 會再看到
+    cmp byte [r8] , 10
+    jne .toolong
+    .dropped:
     mov rax , -2            ; 太長
     ret
     .error:
@@ -247,20 +273,56 @@ fmt_uint:
 
 
 
+;strip_usage 對照表（只在 client.asm 內部用）
+;參數      暫存器   意思
+;buf       rdi      回覆的內容
+;len       rsi      回覆的長度
+;回傳 rax  拿掉最後一行的 "[tokens: ...]"（連同它前面的 '\n'）之後的長度；沒有這一行就是 len
+strip_usage:                ; leaf function
+    mov rax , rsi
+    test rsi , rsi
+    jz .done
+    cmp byte [rdi+rsi-1] , ']'
+    jne .done
+    mov rcx , rsi
+    .back:                  ; 往回找最後一個 '\n'
+    dec rcx
+    js .found               ; 整個回覆只有一行：rcx = -1
+    cmp byte [rdi+rcx] , 10
+    jne .back
+    .found:
+    lea rdx , [rcx+1]       ; 最後一行的開頭
+    mov r8 , rsi
+    sub r8 , rdx
+    cmp r8 , usage_head_len
+    jb .done
+    lea rsi , [rdi+rdx]
+    lea rdi , [usage_head]
+    mov ecx , usage_head_len
+    repe cmpsb
+    jne .done
+    xor eax , eax
+    test rdx , rdx
+    jz .done
+    lea rax , [rdx-1]       ; 換行也不存
+    .done:
+    ret
+
+
 ;_start 對照表（build/client IP:PORT）
 ;參數      位置          意思
 ;argc      [rsp]         命令列參數的個數（值），必須是 2
 ;argv[0]   [rsp+8]       指標：程式名稱字串（用不到）
 ;addr      [rsp+16]      指標：IP:PORT 字串，例如 "100.64.0.1:9000"，要用 parse_addr 拆成 ip 和 port
-;line      fd 0 (stdin)  使用者輸入的一行，讀到 '\n' 或 EOF 為止，'\n' 不送出，最多 65536 bytes
+;line      fd 0 (stdin)  一行一輪，直到 EOF；'\n' 不送出，最多 65530 bytes
 ;輸出      位置          意思
 ;回覆      fd 1 (stdout) 收到 RESPONSE 時：payload 原始 bytes，後面加一個 '\n'
-;錯誤訊息  fd 2 (stderr) 失敗時：一行錯誤說明；收到 ERR 時印 "relay error 碼: 訊息"；這時 stdout 什麼都不印
+;錯誤訊息  fd 2 (stderr) 一輪失敗時印一行說明（ERR 印 "relay error 碼: 訊息"），這輪不存，繼續下一行
 ;結束碼    exit (edi)    意思
-;0         成功，收到 RESPONSE 並印出
-;1         網路錯誤（連不上、送出失敗、回覆不合法或中途斷線）、stdin 讀取錯誤
-;2         用法錯誤（argc 不是 2、IP:PORT 不合法、這一行超過 65536 bytes）
-;3         relay 回了 ERR frame
+;0         stdin 結束（中間某一輪失敗也是 0）
+;1         stdin 讀取錯誤
+;2         用法錯誤（argc 不是 2、IP:PORT 不合法）
+;暫存器    rbx = socket、r13 = 已確定的歷史長度、r14 = 加上這一行的長度、r15 = 這行 / 回覆的長度
 _start:
                             
                             
@@ -276,33 +338,60 @@ _start:
     cmp rax , 0
     jne .bad_addr
 
+    lea rdi , [hist]
+    mov esi , HIST_CAP
+    call history_init wrt ..plt
+    mov r13 , rax               ; r13 = 歷史長度（1，只有 marker）
+
     ; ---- 3. 讀一行 ----
+.next_line:
     lea rdi , [buf]
     mov rsi , BUF_SIZE          ; 65537：多 1 byte 給剛好 65536 bytes 那一行的 '\n'
     call read_line
+    cmp rax , -1
+    je .bye                     ; EOF → exit 0
     cmp rax , -2
-    je .too_long                ; 超過 65536 → exit 2
+    je .too_long
     cmp rax , 0
-    jl .net_fail                ; 讀取錯誤（-4）→ exit 1；這時還沒連線，不用 close
+    jl .stdin_fail              ; 讀取錯誤（-4）→ exit 1
+    cmp rax , LINE_MAX
+    ja .too_long                ; 歷史全丟掉也放不下
     mov r15 , rax               ; r15 = 這一行的長度
 
-    ; ---- 3.5 把這一行包成一筆 user 紀錄 ----
+    ; ---- 3.5 放不下就丟最舊的一輪（問和答兩筆），再把這一行接上去 ----
+    xor r12d , r12d             ; 有沒有丟過
+.fit:
+    lea rax , [r13 + r15 + RECORD_HDR]
+    cmp rax , FRAME_MAX
+    jbe .fits
     lea rdi , [hist]
-    mov esi , FRAME_MAX
-    call history_init wrt ..plt ; rax = 目前長度（1，只有 marker）
+    mov rsi , r13
+    call history_drop_first wrt ..plt
     lea rdi , [hist]
     mov rsi , rax
-    mov edx , FRAME_MAX
+    call history_drop_first wrt ..plt   ; 紀錄一定成對，所以兩次都有東西可丟
+    mov r13 , rax
+    mov r12d , 1
+    jmp .fit
+.fits:
+    test r12d , r12d
+    jz .append
+    mov eax , SYS_WRITE
+    mov edi , STDERR
+    lea rsi , [msg_dropped]
+    mov edx , msg_dropped_len
+    syscall
+.append:
+    lea rdi , [hist]
+    mov rsi , r13
+    mov edx , HIST_CAP
     mov ecx , ROLE_USER
     lea r8 , [buf]
     mov r9 , r15
-    call history_append wrt ..plt   ; rax = 新長度 / -2 = 放不下
-    test rax , rax
-    js .too_long                ; 超過 65530（marker 1 + 紀錄 header 5）→ exit 2
-    mov r15 , rax               ; r15 = payload 長度
-                                ; 到這裡參數和輸入都檢查完了，還沒連線，所以錯誤時什麼都不會送出
+    call history_append wrt ..plt   ; 一定放得下
+    mov r14 , rax               ; r14 = payload 長度；成功收到回覆才算進 r13
 
-    ; ---- 4. 連線 ----
+    ; ---- 4. 連線（一行一個連線）----
     mov edi , [ip]              ; IP（host 位元組序，tcp_connect 自己會轉）
     movzx esi , word [port]     ; port 只有 2 bytes，用 movzx 讀，高位補 0
     call tcp_connect wrt ..plt  ; rax = socket 號碼 / < 0 = -errno（失敗時它自己已經 close 了）
@@ -315,7 +404,7 @@ _start:
     mov esi , REQUEST
     mov edx , 0                 ; flags
     lea rcx , [hist]
-    mov r8 , r15                ; 長度
+    mov r8 , r14                ; 長度
     call frame_write wrt ..plt
     cmp rax , 0
     jl .close_fail              ; 已經連線了，要先 close
@@ -354,8 +443,18 @@ _start:
     mov edx , 1
     syscall
     ; shortcut: 跟 flags.asm 一樣，stdout 短寫不重試
-    mov edi , EXIT_OK
-    jmp .exit
+    lea rdi , [buf]
+    mov rsi , r15
+    call strip_usage            ; rax = 要存的長度
+    mov r9 , rax
+    lea rdi , [hist]
+    mov rsi , r14
+    mov edx , HIST_CAP
+    mov ecx , ROLE_ASSISTANT
+    lea r8 , [buf]
+    call history_append wrt ..plt
+    mov r13 , rax               ; 這一輪確定存下來了
+    jmp .next_line
 
     ; ---- 10. ERR：印 "relay error 碼: 訊息" 到 stderr ----
 .got_err:
@@ -398,9 +497,7 @@ _start:
     lea rsi , [nl]
     mov edx , 1
     syscall
-
-    mov edi , EXIT_RELAY
-    jmp .exit
+    jmp .next_line
 
     ; ---- 出口：每個 label 只放好 rsi = 訊息、edx = 長度、r14d = 結束碼，再跳 .die ----
 .usage:
@@ -413,11 +510,28 @@ _start:
     mov edx , msg_bad_addr_len
     mov r14d , EXIT_USAGE
     jmp .die
+.stdin_fail:
+    lea rsi , [msg_net]
+    mov edx , msg_net_len
+    mov r14d , EXIT_NET
+    ; 下一個就是 .die，不用 jmp
+.die:                           ; 結束整個程式
+    mov eax , SYS_WRITE
+    mov edi , STDERR            ; 錯誤訊息印到 stderr，不會混進 stdout
+    syscall                     ; syscall 只破壞 rax、rcx、r11，r14 還在
+    mov edi , r14d              ; 結束碼
+    jmp .exit
+.bye:
+    mov edi , EXIT_OK
+.exit:                          ; edi = 結束碼
+    mov eax , SYS_EXIT
+    syscall
+
+    ; ---- 只有這一輪失敗：印訊息，讀下一行 ----
 .too_long:
     lea rsi , [msg_too_long]
     mov edx , msg_too_long_len
-    mov r14d , EXIT_USAGE
-    jmp .die
+    jmp .skip
 .close_fail:                    ; 已經連線（rbx 有 fd）才能跳來這裡
     mov rdi , rbx
     call tcp_close wrt ..plt    ; call 會破壞 rsi、rdx，所以訊息要在這之後才放
@@ -425,22 +539,15 @@ _start:
 .net_fail:
     lea rsi , [msg_net]
     mov edx , msg_net_len
-    mov r14d , EXIT_NET
-    jmp .die
+    jmp .skip
 .bad_reply:                     ; 連線已經關了，不能再 close
     lea rsi , [msg_bad_reply]
     mov edx , msg_bad_reply_len
-    mov r14d , EXIT_NET
-    ; 下一個就是 .die，不用 jmp
-.die:
+.skip:
     mov eax , SYS_WRITE
-    mov edi , STDERR            ; 錯誤訊息印到 stderr，不會混進 stdout
-    syscall                     ; syscall 只破壞 rax、rcx、r11，r14 還在
-    mov edi , r14d              ; 結束碼
-.exit:                          ; edi = 結束碼
-    mov eax , SYS_EXIT
+    mov edi , STDERR
     syscall
-
+    jmp .next_line
 
 
 
