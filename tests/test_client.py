@@ -4,6 +4,7 @@ import socket
 import struct
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -134,6 +135,7 @@ class FakeRelay:
         self.payload = None                # 最後一次收到的
         self.payloads = []
         self.connected = False
+        self.delay = 0                     # 回覆前等幾秒
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(len(self.replies))
@@ -157,6 +159,7 @@ class FakeRelay:
                     n = struct.unpack(">I", self.header[4:])[0]
                     self.payload = recv_exactly(c, n)
                     self.payloads.append(self.payload)
+                time.sleep(self.delay)
                 if reply is not None:
                     c.sendall(reply)
 
@@ -738,3 +741,43 @@ def test_pipes_get_no_color(relay_factory):
     r = subprocess.run([str(CLIENT_BIN), relay.addr], input=b"a\nb\n", capture_output=True,
                        env={}, timeout=10)
     assert (r.stdout, r.stderr) == (b"hi\n" + USAGE + b"\n", b"relay error 3: down\n")
+
+
+# --- 等待指示（ADR 0008）---
+
+SPIN = b"\r\xe2\xa0\x8b thinking"             # 第一格 ⠋
+ERASE = b"\r\x1b[K"
+
+
+def slow(relay_factory, reply, seconds=0.8):
+    relay = relay_factory(reply)
+    relay.delay = seconds
+    return relay
+
+
+def test_spinner_shows_while_waiting_and_is_erased(relay_factory):
+    relay = slow(relay_factory, reply_frame(b"ok"))
+    rc, screen, _, _ = run_tty([CLIENT_BIN, relay.addr], b"q\n", env={"NO_COLOR": "1"})
+    assert rc == EXIT_OK
+    assert screen.startswith(SPIN) and screen.endswith(ERASE + b"ok\n")
+    assert screen.count(b" thinking") >= 3 and "⠙".encode() in screen     # 會動
+
+
+def test_spinner_is_dim(relay_factory):
+    relay = slow(relay_factory, reply_frame(b"ok"))
+    screen = run_tty([CLIENT_BIN, relay.addr], b"q\n", env={})[1]
+    assert screen.startswith(b"\r" + DIM + "⠋ thinking".encode() + RESET)
+
+
+@pytest.mark.parametrize("reply", [make_err(3, b"down"), None], ids=["err-frame", "closed"])
+def test_spinner_is_erased_before_an_error(relay_factory, reply):
+    relay = slow(relay_factory, reply)
+    rc, screen, _, _ = run_tty([CLIENT_BIN, relay.addr], b"q\n", tty=("stdout", "stderr"),
+                               env={"NO_COLOR": "1"})
+    assert rc == EXIT_OK and screen.startswith(SPIN)
+    assert screen.index(ERASE) < screen.index(b"error")
+
+
+def test_no_spinner_when_output_is_a_pipe(relay_factory):
+    relay = slow(relay_factory, reply_frame(b"ok"))
+    assert run_client(relay.addr, stdin=b"q\n").stdout == b"ok\n"
