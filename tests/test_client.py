@@ -7,6 +7,8 @@ import threading
 
 import pytest
 
+from ptyrun import run_tty
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 CLIENT_BIN = BUILD / "client"
@@ -589,3 +591,30 @@ def test_bad_token_budget_is_usage_error(relay_factory, budget):
     assert b"usage" in r.stderr
     relay.close()
     assert not relay.connected
+
+
+# --- 終端機上的安全輸出（ADR 0008）---
+
+EVIL = "a\x1b[2Jb\x07c\u009bd\n中文\t".encode()
+SAFE = "a[2Jbcd\n中文\t".encode()
+
+
+def test_reply_on_a_terminal_has_no_controls(relay_factory):
+    relay = relay_factory(reply_frame(EVIL), reply_frame(b"ok"))
+    rc, screen, _, err = run_tty([CLIENT_BIN, relay.addr], b"q\nnext\n")
+    relay.thread.join(5)
+    assert (rc, err) == (EXIT_OK, b"")
+    assert SAFE in screen and b"\x1b[2J" not in screen and b"\x07" not in screen
+    assert relay.payloads[1] == history((1, b"q"), (2, EVIL), (1, b"next"))   # 紀錄保留原文
+
+
+def test_piped_reply_is_left_alone(relay_factory):
+    relay = relay_factory(reply_frame(EVIL))
+    assert run_client(relay.addr, stdin=b"q\n").stdout == EVIL + b"\n"
+
+
+def test_error_message_on_a_terminal_has_no_controls(relay_factory):
+    relay = relay_factory(make_err(4, b"\x1b[31mred\x07"))
+    rc, screen, out, _ = run_tty([CLIENT_BIN, relay.addr], b"q\n", tty=("stderr",))
+    assert (rc, out) == (EXIT_OK, b"")
+    assert b"relay error 4: [31mred" in screen and b"\x07" not in screen
