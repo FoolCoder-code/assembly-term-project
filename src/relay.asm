@@ -43,6 +43,7 @@ REPLY_CAP   equ 1 << 20
 EAGAIN      equ 11
 REAP_S      equ 1           ; how often an idle relay collects finished children
 WNOHANG     equ 1
+CHILD_MAX   equ 8           ; live children; more clients wait in the backlog
 
 ROLE_USER     equ 1
 TYPE_REQUEST  equ 1
@@ -88,6 +89,7 @@ model:      resq 1
 model_len:  resq 1
 rtype:      resb 1
 rflags:     resb 1
+live:       resq 1          ; children not yet reaped
 role:       resb 1          ; one turn of the request, for history_next
 turn_text:  resq 1
 turn_len:   resq 1
@@ -140,7 +142,14 @@ _start:
     call tcp_set_timeouts
 
 accept_loop:
+    xor edx, edx
+    cmp qword [live], CHILD_MAX
+    jae .full                   ; no room: sleep until a child exits
+    mov edx, WNOHANG
+.full:
     call reap
+    cmp qword [live], CHILD_MAX
+    jae accept_loop
     mov rdi, rbx
     call tcp_accept
     cmp rax, -EAGAIN
@@ -152,6 +161,9 @@ accept_loop:
     syscall
     test rax, rax
     jz child
+    js .parent
+    inc qword [live]
+.parent:
     mov rdi, r12                ; parent: the child owns it now; on a failed fork, hang up
     call tcp_close
     jmp accept_loop
@@ -185,16 +197,19 @@ die:
     mov edi, ebx
     syscall
 
-; reap: collect every child that has exited.
+; reap: rdx=WNOHANG, or 0 to wait for the first child. Collects every child that has exited.
 reap:
-    mov eax, 61                 ; wait4(-1, NULL, WNOHANG, NULL)
+    mov eax, 61                 ; wait4(-1, NULL, rdx, NULL)
     mov edi, -1
     xor esi, esi
-    mov edx, WNOHANG
     xor r10d, r10d
     syscall
     test rax, rax
-    jg reap
+    jle .done
+    dec qword [live]
+    mov edx, WNOHANG            ; only the first wait may sleep
+    jmp reap
+.done:
     ret
 
 ; strlen: rdi=str -> rax
