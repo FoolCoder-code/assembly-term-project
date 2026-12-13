@@ -3,14 +3,34 @@
 ; size_t term_sanitize(const char *src, size_t len, char *dst)  -> bytes written
 ;   Copies src without terminal control characters: C0 except \n and \t, DEL, C1,
 ;   and bytes 0x80..0x9F that are not part of a UTF-8 character. dst may be src.
+; void term_wait(long fd, long dim)
+;   Draws a spinner on stdout until fd is readable or broken, then erases it.
 default rel
 
 global term_is_tty:function
 global term_sanitize:function
+global term_wait:function
 
 SYS_IOCTL   equ 16
 TCGETS      equ 0x5401
 TERMIOS_CAP equ 64
+SYS_WRITE   equ 1
+SYS_POLL    equ 7
+POLLIN      equ 1
+STDOUT      equ 1
+EINTR       equ 4
+FIRST_MS    equ 200             ; a quicker reply draws nothing
+FRAME_MS    equ 100
+FRAMES      equ 10
+
+section .data
+frames:     db "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"  ; 3 bytes each
+dim_on:     db 27, "[2m"
+label:      db " thinking"
+label_len   equ $ - label
+dim_off:    db 27, "[0m"
+cr:         db 13
+erase:      db 13, 27, "[K"
 
 section .text
 
@@ -95,6 +115,68 @@ term_sanitize:
 .done:
     mov rax, rdx
     sub rax, r8
+    ret
+
+%macro OUT 2                    ; %1 = address, %2 = length
+    mov eax, SYS_WRITE
+    mov edi, STDOUT
+    lea rsi, [%1]
+    mov edx, %2
+    syscall
+%endmacro
+
+term_wait:
+    push rbx                    ; next frame
+    push r12                    ; dim
+    push r13                    ; timeout
+    sub rsp, 16                 ; struct pollfd
+    mov [rsp], edi
+    mov dword [rsp + 4], POLLIN
+    mov r12, rsi
+    xor ebx, ebx
+    mov r13d, FIRST_MS
+.poll:
+    mov eax, SYS_POLL
+    mov rdi, rsp
+    mov esi, 1
+    mov edx, r13d
+    syscall
+    cmp rax, -EINTR
+    je .poll
+    test rax, rax
+    jnz .ready                  ; data, end of stream or an error: the read reports it
+    mov r13d, FRAME_MS
+    OUT cr, 1
+    test r12, r12
+    jz .frame
+    OUT dim_on, 4
+.frame:
+    mov rax, rbx                ; frames[rbx % FRAMES]
+    xor edx, edx
+    mov ecx, FRAMES
+    div rcx
+    inc rbx
+    lea rsi, [frames]
+    lea rax, [rdx + rdx * 2]
+    add rsi, rax
+    mov eax, SYS_WRITE
+    mov edi, STDOUT
+    mov edx, 3
+    syscall
+    OUT label, label_len
+    test r12, r12
+    jz .poll
+    OUT dim_off, 4
+    jmp .poll
+.ready:
+    test rbx, rbx
+    jz .out                     ; nothing was drawn
+    OUT erase, 4
+.out:
+    add rsp, 16
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 section .note.GNU-stack noalloc noexec nowrite progbits

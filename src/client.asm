@@ -13,6 +13,7 @@ extern history_append       ; history.asm
 extern history_drop_first   ; history.asm
 extern term_is_tty          ; term.asm
 extern term_sanitize        ; term.asm
+extern term_wait            ; term.asm
 
 global _start               ; 程式進入點，ld 會找這個名字
 global parse_addr:function  ; 公開給 ctypes 測試用（build/libclient.so）
@@ -579,6 +580,14 @@ _start:
     cmp rax , 0
     jl .close_fail              ; 已經連線了，要先 close
 
+    ; ---- 5.5 終端機上等回覆時畫 spinner ----
+    cmp byte [out_tty] , 0
+    je .receive
+    mov rdi , rbx
+    movzx esi , byte [out_color]
+    call term_wait wrt ..plt
+
+.receive:
     ; ---- 6. 收回覆 ----
     mov rdi , rbx
     lea rsi , [buf]             ; 送出的那一行已經用不到，buf 拿來收回覆
