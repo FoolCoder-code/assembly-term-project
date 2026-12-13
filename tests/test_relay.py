@@ -481,7 +481,11 @@ def test_pieces_are_forwarded_while_the_model_is_still_writing(relay):
     port, _, _ = relay([OK_HEAD + delta(content="first"), release, delta(content="second") + DONE])
     with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
         c.sendall(ask())
-        assert c.recv(100) == frame(RESPONSE, b"first", flags=MORE)
+        want = frame(RESPONSE, b"first", flags=MORE)   # header and payload may arrive apart
+        got = b""
+        while len(got) < len(want):
+            got += c.recv(len(want) - len(got))
+        assert got == want
         release.set()
         assert frames(read_all(c)) == [(RESPONSE, MORE, b"second"), (RESPONSE, FIN, b"")]
 
