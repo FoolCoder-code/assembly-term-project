@@ -15,8 +15,9 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-CAPTURED = ROOT / "tests" / "fixtures" / "llama_reply.http"
+CAPTURED = ROOT / "tests" / "fixtures" / "llama_stream.http"
 REQUEST, RESPONSE, ERR = 1, 2, 3
+MORE, FIN = 0x02, 0x04
 LOCALHOST = 0x7F000001
 
 
@@ -105,16 +106,38 @@ class FakeLlama:
             if self.gate:
                 self.gate.acquire()
             time.sleep(self.delay)
+            parts = self.reply if isinstance(self.reply, list) else [self.reply]
             try:
-                c.sendall(self.reply)
+                for part in parts:
+                    if isinstance(part, threading.Event):
+                        part.wait(5)
+                    else:
+                        c.sendall(part)
             except OSError:
                 pass
 
 
-def http_reply(content, status=b"200 OK"):
-    body = json.dumps({"choices": [{"message": {"role": "assistant", "content": content}}]},
-                      ensure_ascii=False).encode()
-    return b"HTTP/1.1 " + status + b"\r\nContent-Type: application/json\r\n\r\n" + body
+OK_HEAD = b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+DONE = b"data: [DONE]\n\n"
+
+
+def data(obj):
+    return b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n"
+
+
+def delta(**fields):
+    return data({"choices": [{"index": 0, "delta": fields}]})
+
+
+def usage_event(prompt, completion, total):
+    return data({"choices": [], "usage": {"prompt_tokens": prompt,
+                                          "completion_tokens": completion, "total_tokens": total}})
+
+
+def http_reply(*pieces, status=b"200 OK", usage=None):
+    """A streamed reply with one content delta per piece (ADR 0010)."""
+    head = OK_HEAD.replace(b"200 OK", status)
+    return head + b"".join(delta(content=p) for p in pieces) + (usage or b"") + DONE
 
 
 @pytest.fixture
@@ -175,15 +198,29 @@ def read_all(c):
     return data
 
 
+def frames(raw):
+    """Split a byte stream into (type, flags, payload)."""
+    out = []
+    while raw:
+        version, type_, flags, reserved, length = struct.unpack(">BBBBI", raw[:8])
+        assert (version, reserved) == (1, 0) and len(raw) >= 8 + length
+        out.append((type_, flags, raw[8:8 + length]))
+        raw = raw[8 + length:]
+    return out
+
+
 def exchange(port, raw):
-    """Send raw bytes, read to EOF, return (type, payload) of the single reply frame."""
+    """Send raw bytes, read to EOF, return (type, payload) of the reply with its pieces joined."""
     with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
         c.sendall(raw)
-        data = read_all(c)
-    version, type_, flags, reserved, length = struct.unpack(">BBBBI", data[:8])
-    assert (version, flags, reserved) == (1, 0, 0)
-    assert len(data) == 8 + length
-    return type_, data[8:]
+        got = frames(read_all(c))
+    *pieces, (type_, flags, payload) = got
+    assert all((t, f) == (RESPONSE, MORE) and p for t, f, p in pieces)
+    assert flags == (FIN if type_ == RESPONSE else 0)
+    if type_ == ERR:
+        assert not pieces
+        return type_, payload
+    return type_, b"".join(p for _, _, p in pieces) + payload
 
 
 def err_code(reply):
@@ -203,7 +240,7 @@ def test_reply_round_trip(relay):
     assert f"Content-Length: {len(body)}".encode() in head
     sent = json.loads(body)
     assert sent["model"] == "test-model"
-    assert sent["stream"] is False
+    assert sent["stream"] is True and sent["stream_options"] == {"include_usage": True}
     assert sent["messages"] == [{"role": "user", "content": line}]
 
 
@@ -263,7 +300,10 @@ def test_non_200_is_err_4(relay):
     assert err_code(exchange(port, ask())) == 4
 
 
-@pytest.mark.parametrize("reply", [b"", b"HTTP/1.1 200 OK\r\n\r\n{}"])
+@pytest.mark.parametrize("reply", [
+    b"", b"HTTP/1.0 200 OK\r\n\r\n", OK_HEAD + delta(content="x")[:-9],
+    OK_HEAD + b"data: nonsense\n\n" + DONE, b"HTTP/1.0 200 OK\r\n\r\n{}",
+], ids=["empty", "no-events", "cut-event", "bad-event", "not-a-stream"])
 def test_malformed_upstream_reply_is_err_4(relay, reply):
     port, _, _ = relay(reply)
     assert err_code(exchange(port, ask())) == 4
@@ -421,22 +461,66 @@ def test_port_in_use_is_exit_1():
     assert r.returncode == 1
 
 
-def test_replays_captured_llama_reply_with_usage(relay):
-    raw = CAPTURED.read_bytes()
-    data = json.loads(raw.partition(b"\r\n\r\n")[2])
-    usage = data["usage"]
-    want = (data["choices"][0]["message"]["content"]
-            + "\n[tokens: prompt {prompt_tokens}, completion {completion_tokens},"
-              " total {total_tokens}]".format(**usage))
-    port, _, _ = relay(raw)
-    assert exchange(port, ask()) == (RESPONSE, want.encode())
+def test_replays_the_captured_stream(relay):
+    port, _, _ = relay(CAPTURED.read_bytes())
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+        c.sendall(ask())
+        got = frames(read_all(c))
+    pieces = [p.decode() for t, f, p in got[:-1] if (t, f) == (RESPONSE, MORE)]
+    assert pieces == ["你好", "，", "很高", "興", "認識", "你", "！"]  # no reasoning, no empty one
+    assert got[-1] == (RESPONSE, FIN, b"\n[tokens: prompt 32, completion 74, total 106]")
 
 
-def test_usage_that_does_not_fit_in_the_frame_is_left_out(relay):
-    body = json.dumps({"choices": [{"message": {"content": "x" * 65530}}],
-                       "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}})
-    port, _, _ = relay(b"HTTP/1.0 200 OK\r\n\r\n" + body.encode())
+def test_usage_that_does_not_fit_in_the_reply_is_left_out(relay):
+    port, _, _ = relay(http_reply("x" * 65530, usage=usage_event(1, 2, 3)))
     assert exchange(port, ask()) == (RESPONSE, b"x" * 65530)
+
+
+def test_pieces_are_forwarded_while_the_model_is_still_writing(relay):
+    release = threading.Event()
+    port, _, _ = relay([OK_HEAD + delta(content="first"), release, delta(content="second") + DONE])
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+        c.sendall(ask())
+        assert c.recv(100) == frame(RESPONSE, b"first", flags=MORE)
+        release.set()
+        assert frames(read_all(c)) == [(RESPONSE, MORE, b"second"), (RESPONSE, FIN, b"")]
+
+
+@pytest.mark.parametrize("ending,code", [(b"", 4), (b"data: oops\n\n", 4)],
+                         ids=["closed", "bad-line"])
+def test_upstream_that_fails_mid_stream(relay, ending, code):
+    port, _, _ = relay(OK_HEAD + delta(content="part") + ending)
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+        c.sendall(ask())
+        first, (type_, flags, payload) = frames(read_all(c))
+    assert first == (RESPONSE, MORE, b"part")
+    assert (type_, flags, struct.unpack(">H", payload[:2])[0]) == (ERR, 0, code)
+
+
+def test_pieces_over_the_frame_limit_are_err_5(relay):
+    port, _, _ = relay(http_reply("x" * 65536, "y"))
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+        c.sendall(ask())
+        got = frames(read_all(c))
+    assert got[0] == (RESPONSE, MORE, b"x" * 65536)
+    assert got[1][0] == ERR and struct.unpack(">H", got[1][2][:2])[0] == 5
+
+
+def test_client_that_disconnects_mid_stream(relay, tmp_path):
+    release = threading.Event()
+    rest = [delta(content="y" * 1000)] * 20 + [DONE]
+    log = tmp_path / "log"
+    port, _, p = relay([OK_HEAD + delta(content="x"), release, b"".join(rest)], log=log)
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+        c.sendall(ask())
+        assert c.recv(100)
+    release.set()
+    deadline = time.time() + 5
+    while b"result=gone" not in log.read_bytes():
+        assert time.time() < deadline, log.read_bytes()
+        time.sleep(0.02)
+    wait_for_children(p, 0)
+    assert p.poll() is None
 
 
 # --- the chat client against the real relay ---
@@ -476,8 +560,7 @@ def sent_messages(request):
 
 
 def test_usage_line_does_not_reach_the_model(relay):
-    usage = b'"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3},"choices"'
-    port, llama, _ = relay(http_reply("ok").replace(b'"choices"', usage))
+    port, llama, _ = relay(http_reply("ok", usage=usage_event(1, 2, 3)))
     r = run_client(port, b"one\ntwo\n")
     assert r.stdout == b"ok\n[tokens: prompt 1, completion 2, total 3]\n" * 2
     assert sent_messages(llama.requests[1]) == [("user", "one"), ("assistant", "ok"), ("user", "two")]
@@ -513,8 +596,8 @@ def test_a_slow_reply_does_not_block_the_next_client(relay):
             second.sendall(ask(b"second"))
             wait_for_requests(llama, 2)  # it reaches the model while the first one waits
             gate.release(2)
-            assert read_all(second).endswith(b"ok")
-        assert read_all(first).endswith(b"ok")
+            assert b"ok" in read_all(second)
+        assert b"ok" in read_all(first)
 
 
 def test_a_child_does_not_hold_the_listening_socket(relay):
@@ -528,7 +611,7 @@ def test_a_child_does_not_hold_the_listening_socket(relay):
         with pytest.raises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=5)
         gate.release()
-        assert read_all(c).endswith(b"ok")
+        assert b"ok" in read_all(c)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores RLIMIT_NPROC")
@@ -573,7 +656,7 @@ def test_connections_over_the_child_limit_wait(relay):
         assert len(children(p)) == 8
         silent.pop().close()  # one child exits, so there is room
         ninth.settimeout(5)
-        assert read_all(ninth).endswith(b"ok")
+        assert b"ok" in read_all(ninth)
     for c in silent:
         c.close()
     wait_for_children(p, 0)

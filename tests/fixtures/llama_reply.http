@@ -1,8 +1,0 @@
-HTTP/1.0 200 OK
-Content-Length: 823
-Content-Type: application/json
-Date: Sun, 13 Dec 2026 03:26:53 GMT
-Server: BaseHTTP/0.6 Python/3.12.3
-X-Request-Id: chatcmpl-bfdb260ee80947b783e7cac3
-
-{"id": "chatcmpl-bfdb260ee80947b783e7cac3", "object": "chat.completion", "created": 1797132413, "model": "Qwen4 35B A3B 512K", "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi! How's it going? What can I help you with today?", "reasoning_content": "The user just said \"hi\". I should respond warmly and briefly, and invite them to share what they'd like to talk about or work on."}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 23, "completion_tokens": 47, "total_tokens": 70, "prompt_tokens_details": {"cached_tokens": 0}}, "timings": {"cache_n": 0, "prompt_n": 23, "prompt_ms": 91.5, "prompt_per_token_ms": 3.978, "prompt_per_second": 251.4, "predicted_n": 47, "predicted_ms": 175.9, "predicted_per_token_ms": 3.743, "predicted_per_second": 267.2, "draft_n": 47, "draft_n_accepted": 36}}
