@@ -4,6 +4,11 @@
 ; http_build_history_body(dst, cap, model, model_len, history, len)  -> bytes written (ADR 0005 payload)
 ;   -1 if the history is malformed, -2 if dst is too small. Worst case under 7 bytes per history byte.
 ; http_read_reply(fd, buf, cap)                                      -> bytes read until EOF
+; http_read_line(fd, buf, cap, size_t state[2], char **line)          -> length of the next line
+;   state starts zeroed and buf keeps unread bytes. -4 line over cap, -7 end of stream.
+; http_check_status(line, len)                                       -> 0 for "HTTP/1.x 200"
+; http_sse_line(line, len, dst, cap)                                 -> bytes of the content delta, 0 if none
+;   -5 for "data: [DONE]" (ADR 0010).
 ; http_extract_content(src, len, dst, cap)                           -> bytes of unescaped "content"
 ; http_format_usage(src, len, dst, cap)                              -> bytes of the usage line, 0 if none or no room
 default rel
@@ -18,6 +23,9 @@ global http_build_history_body:function
 global http_read_reply:function
 global http_extract_content:function
 global http_format_usage:function
+global http_read_line:function
+global http_check_status:function
+global http_sse_line:function
 
 section .data
 req_head:       db "POST /v1/chat/completions HTTP/1.0", 13, 10, "Host: "
@@ -287,6 +295,205 @@ http_read_reply:
 .done:
     mov rax, r14
 .out:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; http_read_line: rdi=fd rsi=buf rdx=cap rcx=state {start, end} r8=line
+http_read_line:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+    mov r15, r8
+.again:
+    mov rax, [r14]               ; look for '\n' in [start, end)
+.scan:
+    cmp rax, [r14 + 8]
+    jae .more
+    cmp byte [r12 + rax], 10
+    je .found
+    inc rax
+    jmp .scan
+.more:
+    mov rcx, [r14 + 8]           ; move the unfinished line to the front
+    sub rcx, [r14]
+    mov rsi, [r14]
+    add rsi, r12
+    mov rdi, r12
+    mov [r14 + 8], rcx
+    mov qword [r14], 0
+    rep movsb
+    mov rdx, r13
+    sub rdx, [r14 + 8]
+    jz .full
+    mov rsi, r12
+    add rsi, [r14 + 8]
+    mov rdi, rbx
+    call recv_some wrt ..plt
+    test rax, rax
+    js .out
+    jz .eof
+    add [r14 + 8], rax
+    jmp .again
+.full:
+    mov rax, -4
+    jmp .out
+.eof:
+    mov rax, -7
+    jmp .out
+.found:
+    mov rcx, [r14]               ; line start
+    lea rdx, [r12 + rcx]
+    mov [r15], rdx
+    lea rdx, [rax + 1]
+    mov [r14], rdx
+    sub rax, rcx                 ; length
+    jz .out
+    lea rdx, [r12 + rcx]
+    cmp byte [rdx + rax - 1], 13
+    jne .out
+    dec rax
+.out:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; http_check_status: rdi=line rsi=len
+http_check_status:
+    cmp rsi, 12                  ; "HTTP/1.0 200" needs 12 bytes
+    jb .malformed
+    cmp dword [rdi], 0x50545448  ; "HTTP"
+    jne .malformed
+    cmp byte [rdi + 4], '/'
+    jne .malformed
+    cmp byte [rdi + 5], '1'
+    jne .malformed
+    cmp byte [rdi + 6], '.'
+    jne .malformed
+    cmp dword [rdi + 8], 0x30303220 ; " 200"
+    jne .bad_status
+    xor eax, eax
+    ret
+.bad_status:
+    mov rax, -3
+    ret
+.malformed:
+    mov rax, -1
+    ret
+
+; http_sse_line: rdi=line rsi=len rdx=dst rcx=cap
+http_sse_line:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+
+    mov rbx, rdi
+    mov r12, rsi
+    mov r13, rdx
+    mov r14, rcx
+
+    cmp r12, 5                   ; comments, blank lines and other fields carry no text
+    jb .none
+    cmp dword [rbx], 0x61746164  ; "data"
+    jne .none
+    cmp byte [rbx + 4], ':'
+    jne .none
+    mov ebp, 5
+.skip_data_ws:
+    cmp rbp, r12
+    jae .malformed
+    cmp byte [rbx + rbp], ' '
+    jne .payload
+    inc rbp
+    jmp .skip_data_ws
+.payload:
+    mov rax, r12
+    sub rax, rbp
+    cmp rax, 6
+    jne .object
+    cmp dword [rbx + rbp], 0x4E4F445B   ; "[DON"
+    jne .object
+    cmp word [rbx + rbp + 4], 0x5D45    ; "E]"
+    jne .object
+    mov rax, -5
+    jmp .out
+.object:
+    cmp byte [rbx + rbp], '{'
+    jne .malformed
+    cmp byte [rbx + r12 - 1], '}'
+    jne .malformed
+
+.find_key:                       ; a raw "content": can only be a key
+    lea rax, [rbp + content_key_len]
+    cmp rax, r12
+    ja .none
+    lea rsi, [rbx + rbp]
+    lea rdi, [rel content_key]
+    mov ecx, content_key_len
+    call mem_eq
+    test eax, eax
+    jnz .got_key
+    inc rbp
+    jmp .find_key
+.got_key:
+    add rbp, content_key_len
+.skip_ws:
+    cmp rbp, r12
+    jae .malformed
+    cmp byte [rbx + rbp], ' '
+    jne .after_ws
+    inc rbp
+    jmp .skip_ws
+.after_ws:
+    cmp byte [rbx + rbp], 'n'    ; "content": null
+    je .none
+    cmp byte [rbx + rbp], '"'
+    jne .malformed
+    inc rbp
+    mov r15, rbp
+.string:
+    cmp rbp, r12
+    jae .malformed
+    cmp byte [rbx + rbp], '\'
+    je .escape
+    cmp byte [rbx + rbp], '"'
+    je .string_end
+    inc rbp
+    jmp .string
+.escape:
+    add rbp, 2
+    jmp .string
+.string_end:
+    lea rdi, [rbx + r15]
+    mov rsi, rbp
+    sub rsi, r15
+    mov rdx, r13
+    mov rcx, r14
+    call json_unescape wrt ..plt
+    jmp .out
+.none:
+    xor eax, eax
+    jmp .out
+.malformed:
+    mov rax, -1
+.out:
+    pop rbp
+    pop r15
     pop r14
     pop r13
     pop r12
