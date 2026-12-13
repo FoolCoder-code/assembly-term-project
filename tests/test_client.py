@@ -405,7 +405,7 @@ def test_bad_address_does_not_connect(relay_factory, fmt):
     assert not relay.connected
 
 
-@pytest.mark.parametrize("args", [[], ["127.0.0.1:9000", "extra"]], ids=["none", "too-many"])
+@pytest.mark.parametrize("args", [[], ["127.0.0.1:9000", "10", "extra"]], ids=["none", "too-many"])
 def test_wrong_arg_count_is_usage_error(args):
     r = run_client(*args, stdin=b"hi\n")
     assert r.returncode == EXIT_USAGE
@@ -548,3 +548,44 @@ def test_other_slash_lines_are_sent_as_text(relay_factory, line):
     relay.thread.join(5)
     assert (r.returncode, r.stderr) == (EXIT_OK, b"")
     assert relay.payload == one_turn(line)
+
+
+# --- token 上限（第二個參數）：用 bytes 估計，3 bytes 算 1 token ---
+
+def budget_chat(relay_factory, budget, lines, replies):
+    relay = relay_factory(*map(reply_frame, replies))
+    r = run_client(relay.addr, budget, stdin=b"".join(line + b"\n" for line in lines))
+    relay.thread.join(5)
+    assert r.returncode == EXIT_OK
+    return relay.payloads, r.stderr
+
+
+@pytest.mark.parametrize("extra,dropped", [(0, False), (1, True)], ids=["at-budget", "one-over"])
+def test_token_budget_drops_the_oldest_turn(relay_factory, extra, dropped):
+    # 第二個 request：1 + (5+1) + (5+4) + (5+len) bytes；30 token = 90 bytes
+    last = b"b" * (90 - len(history((1, b"q"), (2, b"rrrr"), (1, b""))) + extra)
+    payloads, err = budget_chat(relay_factory, 30, [b"q", last], [b"rrrr", b"ok"])
+    if dropped:
+        assert (payloads[1], err) == (one_turn(last), DROPPED)
+    else:
+        assert (payloads[1], err) == (history((1, b"q"), (2, b"rrrr"), (1, last)), b"")
+
+
+def test_a_line_over_the_token_budget_is_still_sent(relay_factory):
+    payloads, err = budget_chat(relay_factory, 1, [b"a long first line"], [b"ok"])
+    assert (payloads, err) == ([one_turn(b"a long first line")], b"")
+
+
+def test_byte_limit_still_applies_with_a_large_token_budget(relay_factory):
+    payloads, err = budget_chat(relay_factory, 1000000, [b"q", b"b"], [b"y" * FRAME_MAX, b"ok"])
+    assert (payloads[1], err) == (one_turn(b"b"), DROPPED)
+
+
+@pytest.mark.parametrize("budget", ["0", "", "x", "12x", "-1", "1000001", "99999999999999999999"])
+def test_bad_token_budget_is_usage_error(relay_factory, budget):
+    relay = relay_factory()
+    r = run_client(relay.addr, budget, stdin=b"hi\n")
+    assert (r.returncode, r.stdout) == (EXIT_USAGE, b"")
+    assert b"usage" in r.stderr
+    relay.close()
+    assert not relay.connected
