@@ -2,7 +2,7 @@
 
 English | [繁體中文](README.zh-TW.md)
 
-A school term project: a terminal chat client and a relay, both written in x86-64 NASM with raw Linux syscalls and no libc. The client sends each line to the relay. The relay asks a llama-swap service for a reply and sends it back.
+A school term project: a terminal chat client and a relay, both written in x86-64 NASM with raw Linux syscalls and no libc. The client sends each line to the relay. The relay asks an OpenAI-compatible endpoint for a reply and sends it back.
 
 ## Requirements
 
@@ -37,8 +37,10 @@ build/relay 0.0.0.0:9000 127.0.0.1:8100 your-model-name
 | Argument | Meaning |
 |---|---|
 | `0.0.0.0:9000` | Address and port the relay listens on |
-| `127.0.0.1:8100` | Address and port of llama-swap |
-| `your-model-name` | Model name sent to llama-swap, at most 256 bytes |
+| `127.0.0.1:8100` | Address and port of the OpenAI-compatible endpoint |
+| `your-model-name` | Model name sent to the endpoint, at most 256 bytes |
+
+The endpoint can be any server that answers `POST /v1/chat/completions` with a streamed reply over plain HTTP, without an API key. There is no TLS, so a hosted service that requires HTTPS does not work directly. Only llama-swap has been tested.
 
 Addresses are IPv4 numbers. There is no name lookup. The relay exits with status 2 for bad arguments and 1 when it cannot listen. It logs one line per request to stderr, without the message text.
 
@@ -46,7 +48,7 @@ The relay has no authentication and no encryption. Listen only on a network you 
 
 ### On the home server
 
-Run the relay on the machine that runs llama-swap. To update it, pull, build, stop the old relay and start it again:
+Run the relay on the machine that runs the endpoint. To update it, pull, build, stop the old relay and start it again:
 
 ```bash
 git pull
@@ -92,7 +94,7 @@ echo "What is a syscall?" | build/client 127.0.0.1:9000
 - [Architecture](docs/architecture.md)
 - [Frame protocol](docs/adr/0001-frame-protocol.md)
 - [Client and relay](docs/adr/0002-client-and-relay.md)
-- [Relay to llama-swap](docs/adr/0003-relay-to-llama-swap.md)
+- [Relay to the model endpoint](docs/adr/0003-relay-to-llama-swap.md)
 - [Conversation history](docs/adr/0005-conversation-history.md)
 - [Terminal interface](docs/adr/0008-terminal-interface.md)
 - [Contributing](CONTRIBUTING.md)

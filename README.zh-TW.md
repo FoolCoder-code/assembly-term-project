@@ -2,7 +2,7 @@
 
 [English](README.md) | 繁體中文
 
-學校的期末專題：一個終端機（terminal）聊天用戶端（client）和一個中繼伺服器（relay），全部用 x86-64 NASM 寫成，直接使用 Linux 系統呼叫（system call），不連結 libc。用戶端把每一行送給中繼伺服器，中繼伺服器向 llama-swap 服務要回覆，再送回來。
+學校的期末專題：一個終端機（terminal）聊天用戶端（client）和一個中繼伺服器（relay），全部用 x86-64 NASM 寫成，直接使用 Linux 系統呼叫（system call），不連結 libc。用戶端把每一行送給中繼伺服器，中繼伺服器向 OpenAI 相容端點（OpenAI-compatible endpoint）要回覆，再送回來。
 
 ## 需求
 
@@ -37,8 +37,10 @@ build/relay 0.0.0.0:9000 127.0.0.1:8100 your-model-name
 | 參數（argument） | 意義 |
 |---|---|
 | `0.0.0.0:9000` | 中繼伺服器監聽（listen）的位址和通訊埠（port） |
-| `127.0.0.1:8100` | llama-swap 的位址和通訊埠 |
-| `your-model-name` | 送給 llama-swap 的模型名稱，最多 256 位元組（byte） |
+| `127.0.0.1:8100` | OpenAI 相容端點的位址和通訊埠 |
+| `your-model-name` | 送給端點的模型名稱，最多 256 位元組（byte） |
+
+端點可以是任何用明文 HTTP、不需要 API 金鑰（API key）、以串流（streaming）回覆 `POST /v1/chat/completions` 的伺服器。程式不支援 TLS，所以要求 HTTPS 的雲端服務不能直接用。只實測過 llama-swap。
 
 位址只能是 IPv4 數字，不做名稱查詢。參數錯誤時結束碼（exit status）是 2，無法監聽時是 1。每個請求（request）會在標準錯誤（stderr）記一行紀錄（log），不含訊息內容。
 
@@ -46,7 +48,7 @@ build/relay 0.0.0.0:9000 127.0.0.1:8100 your-model-name
 
 ### 在家用伺服器上
 
-在跑 llama-swap 的同一台機器上執行中繼伺服器。更新時：拉取、建置、停掉舊的，再啟動：
+在跑端點的同一台機器上執行中繼伺服器。更新時：拉取、建置、停掉舊的，再啟動：
 
 ```bash
 git pull
@@ -94,7 +96,7 @@ echo "What is a syscall?" | build/client 127.0.0.1:9000
 - [架構說明（中文）](docs/architecture.zh-TW.md)
 - [訊框協定（frame protocol）](docs/adr/0001-frame-protocol.md)
 - [用戶端與中繼伺服器](docs/adr/0002-client-and-relay.md)
-- [中繼伺服器到 llama-swap](docs/adr/0003-relay-to-llama-swap.md)
+- [中繼伺服器到模型端點](docs/adr/0003-relay-to-llama-swap.md)
 - [對話紀錄](docs/adr/0005-conversation-history.md)
 - [終端機介面](docs/adr/0008-terminal-interface.md)
 - [參與開發](CONTRIBUTING.md)

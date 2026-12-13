@@ -2,7 +2,7 @@
 
 English | [繁體中文](architecture.zh-TW.md)
 
-A terminal client talks to a relay through a custom frame protocol. The relay calls llama-swap over HTTP and returns the reply. Both programs are written in x86-64 NASM with raw syscalls.
+A terminal client talks to a relay through a custom frame protocol. The relay calls an OpenAI-compatible endpoint over HTTP and returns the reply. Both programs are written in x86-64 NASM with raw syscalls.
 
 The decisions behind this design are in [ADR 0001](adr/0001-frame-protocol.md), [ADR 0002](adr/0002-client-and-relay.md), [ADR 0003](adr/0003-relay-to-llama-swap.md), [ADR 0004](adr/0004-relay-timeouts.md), [ADR 0005](adr/0005-conversation-history.md), [ADR 0006](adr/0006-no-history-summary.md), [ADR 0007](adr/0007-relay-process-model.md), [ADR 0008](adr/0008-terminal-interface.md), [ADR 0009](adr/0009-test-strategy.md) and [ADR 0010](adr/0010-streamed-replies.md).
 
@@ -12,7 +12,7 @@ The decisions behind this design are in [ADR 0001](adr/0001-frame-protocol.md), 
 flowchart LR
     user([User]) --> client[Client]
     client -- "frames over TCP, Tailscale" --> relay[Relay]
-    relay -- "HTTP, same machine" --> swap[llama-swap]
+    relay -- "HTTP" --> swap[OpenAI-compatible endpoint]
     swap --> model[Model]
 
     subgraph local [Your machine]
@@ -33,7 +33,7 @@ sequenceDiagram
     participant U as User
     participant C as Client
     participant R as Relay
-    participant L as llama-swap
+    participant L as Endpoint
 
     U->>C: one line of text
     C->>R: REQUEST frame (history and new line)
@@ -57,7 +57,7 @@ If anything fails after the relay accepts the connection, the relay sends an ERR
 |---|---|---|
 | User to client | Terminal | Local |
 | Client to relay | Frames over TCP | Tailscale encrypts the link. The relay has no authentication. |
-| Relay to llama-swap | Plain HTTP | Stays on one machine |
+| Relay to endpoint | Plain HTTP | Unencrypted. Keep it on one machine or a trusted network. |
 
 Every length field that arrives over the network is checked before it is used. The maximum payload is set in ADR 0001.
 

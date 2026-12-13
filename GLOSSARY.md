@@ -4,10 +4,10 @@
 The terminal program that reads lines from the user and sends each one, with the history, to the relay.
 
 **relay**
-The server program on the home server. It receives frames from the client, calls llama-swap over HTTP, and sends the reply back as a frame.
+The server program on the home server. It receives frames from the client, calls the upstream over HTTP, and sends the reply back as a frame.
 
 **upstream**
-llama-swap, the HTTP service the relay calls.
+The OpenAI-compatible HTTP endpoint the relay calls, for example llama-swap.
 
 **frame**
 One message on the wire: an 8-byte header followed by a payload. See ADR 0001.

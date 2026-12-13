@@ -2,7 +2,7 @@
 
 [English](architecture.md) | 繁體中文
 
-終端機（terminal）上的用戶端（client）透過自訂的訊框協定（frame protocol）和中繼伺服器（relay）溝通。中繼伺服器用 HTTP 呼叫 llama-swap，再把回覆送回來。兩個程式都用 x86-64 NASM 寫成，直接使用系統呼叫（system call）。
+終端機（terminal）上的用戶端（client）透過自訂的訊框協定（frame protocol）和中繼伺服器（relay）溝通。中繼伺服器用 HTTP 呼叫 OpenAI 相容端點（OpenAI-compatible endpoint），再把回覆送回來。兩個程式都用 x86-64 NASM 寫成，直接使用系統呼叫（system call）。
 
 設計背後的決策寫在英文的架構決策紀錄（Architecture Decision Record, ADR）：[0001](adr/0001-frame-protocol.md)、[0002](adr/0002-client-and-relay.md)、[0003](adr/0003-relay-to-llama-swap.md)、[0004](adr/0004-relay-timeouts.md)、[0005](adr/0005-conversation-history.md)、[0006](adr/0006-no-history-summary.md)、[0007](adr/0007-relay-process-model.md)、[0008](adr/0008-terminal-interface.md)、[0009](adr/0009-test-strategy.md) 和 [0010](adr/0010-streamed-replies.md)。
 
@@ -12,7 +12,7 @@
 flowchart LR
     user([使用者]) --> client[用戶端]
     client -- "訊框，經 TCP 和 Tailscale" --> relay[中繼伺服器]
-    relay -- "HTTP，同一台機器" --> swap[llama-swap]
+    relay -- "HTTP" --> swap[OpenAI 相容端點]
     swap --> model[模型]
 
     subgraph local [你的電腦]
@@ -33,7 +33,7 @@ sequenceDiagram
     participant U as 使用者
     participant C as 用戶端
     participant R as 中繼伺服器
-    participant L as llama-swap
+    participant L as 端點
 
     U->>C: 一行文字
     C->>R: REQUEST 訊框（對話紀錄和新的這一行）
@@ -57,7 +57,7 @@ sequenceDiagram
 |---|---|---|
 | 使用者到用戶端 | 終端機 | 本機 |
 | 用戶端到中繼伺服器 | TCP 上的訊框 | Tailscale 加密連線。中繼伺服器沒有身分驗證（authentication）。 |
-| 中繼伺服器到 llama-swap | 明文 HTTP | 不離開同一台機器 |
+| 中繼伺服器到端點 | 明文 HTTP | 未加密，應放在同一台機器或信任的網路 |
 
 從網路收到的每個長度欄位，使用前都會檢查。負載（payload）的上限定在 ADR 0001。
 

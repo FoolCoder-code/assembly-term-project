@@ -1,4 +1,4 @@
-; HTTP/1.0 client for llama-swap: build a chat request, read the streamed reply line by line.
+; HTTP/1.0 client for an OpenAI-compatible endpoint: build a chat request, read the streamed reply line by line.
 ; Errors: -1 malformed, -2 buffer too small, -3 status not 200, -4 line larger than buffer; socket errors are -errno.
 ; http_build_request(dst, cap, host, host_len, body, body_len)      -> bytes written
 ; http_build_history_body(dst, cap, model, model_len, history, len)  -> bytes written (ADR 0005 payload)

@@ -1,4 +1,4 @@
-; Relay: one REQUEST frame in, one call to llama-swap, the reply out in RESPONSE frames (ADR 0010).
+; Relay: one REQUEST frame in, one call to the upstream, the reply out in RESPONSE frames (ADR 0010).
 ; Usage: relay BIND_IP:PORT UPSTREAM_IP:PORT MODEL
 ; Exit: 1 if it cannot listen or accept, 2 on a usage error. Otherwise it serves until killed.
 ; One child per connection. Protocol: ADR 0001. Upstream call: ADR 0003.
