@@ -1,6 +1,6 @@
 # 0004: Relay timeouts
 
-Status: proposed
+Status: accepted
 
 ## Context
 

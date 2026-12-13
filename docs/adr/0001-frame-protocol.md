@@ -63,7 +63,7 @@ A receiver that rejects a frame sends an ERR frame and closes the connection.
 | 3 | Upstream connection failed |
 | 4 | Upstream returned a status other than 200 |
 | 5 | Upstream response too large |
-| 6 | Upstream timed out (proposed in [ADR 0004](0004-relay-timeouts.md)) |
+| 6 | Upstream timed out (see [ADR 0004](0004-relay-timeouts.md)) |
 
 ### Exchange
 

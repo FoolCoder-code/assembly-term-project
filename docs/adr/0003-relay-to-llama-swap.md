@@ -1,6 +1,6 @@
 # 0003: Relay to llama-swap
 
-Status: accepted. [ADR 0004](0004-relay-timeouts.md) proposes to amend the timeout rule: the upstream timeout is long, not absent.
+Status: accepted. [ADR 0004](0004-relay-timeouts.md) amends the timeout rule: the upstream timeout is long, not absent.
 
 ## Context
 
