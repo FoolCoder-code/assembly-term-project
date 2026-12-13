@@ -1,7 +1,7 @@
-; Relay: one REQUEST frame in, one call to llama-swap, one RESPONSE or ERR frame out.
+; Relay: one REQUEST frame in, one call to llama-swap, the reply out in RESPONSE frames (ADR 0010).
 ; Usage: relay BIND_IP:PORT UPSTREAM_IP:PORT MODEL
 ; Exit: 1 if it cannot listen or accept, 2 on a usage error. Otherwise it serves until killed.
-; Serves one connection at a time. Protocol: ADR 0001. Upstream call: ADR 0003.
+; One child per connection. Protocol: ADR 0001. Upstream call: ADR 0003.
 default rel
 
 extern parse_addr
@@ -18,8 +18,9 @@ extern frame_write
 extern http_build_history_body
 extern history_next
 extern http_build_request
-extern http_read_reply
-extern http_extract_content
+extern http_read_line
+extern http_check_status
+extern http_sse_line
 extern http_format_usage
 
 global _start
@@ -29,7 +30,8 @@ MODEL_MAX   equ 256
 ; Worst case: a frame of empty turns grows under 7x, a model byte up to 6x.
 BODY_CAP    equ 7 * FRAME_MAX + 6 * MODEL_MAX + 4096
 REQ_CAP     equ BODY_CAP + 4096                      ; plus the HTTP headers
-REPLY_CAP   equ 1 << 20
+REPLY_CAP   equ 1 << 20     ; the longest line of the upstream reply
+USAGE_CAP   equ 128
 
 ; Seconds, ADR 0004. relay-fast (tests) assembles with -D overrides.
 %ifndef CLIENT_RECV_S
@@ -53,6 +55,7 @@ TYPE_REQUEST  equ 1
 TYPE_RESPONSE equ 2
 TYPE_ERR      equ 3
 FLAG_MORE     equ 0x02
+FLAG_FIN      equ 0x04
 
 ERR_HEADER    equ 1
 ERR_TOO_LARGE equ 2
@@ -121,7 +124,12 @@ role:       resb 1          ; one turn of the request, for history_next
 turn_text:  resq 1
 turn_len:   resq 1
 request:    resb FRAME_MAX  ; payload from the client
-content:    resb FRAME_MAX  ; reply text to the client
+content:    resb FRAME_MAX  ; one piece of reply text
+usage_text: resb USAGE_CAP  ; the usage line, sent in the last frame
+usage_len:  resq 1
+sent:       resq 1          ; reply bytes sent to the client
+lstate:     resq 2          ; http_read_line: unread part of reply
+line:       resq 1
 body:       resb BODY_CAP
 http_req:   resb REQ_CAP
 reply:      resb REPLY_CAP
@@ -241,6 +249,15 @@ reap:
 .done:
     ret
 
+; next_line: r12=upstream fd -> rax = length of the next line, at [line]
+next_line:
+    mov rdi, r12
+    lea rsi, [reply]
+    mov edx, REPLY_CAP
+    lea rcx, [lstate]
+    lea r8, [line]
+    jmp http_read_line wrt ..plt
+
 ; strlen: rdi=str -> rax
 strlen:
     xor eax, eax
@@ -350,55 +367,93 @@ serve:
     mov rdx, r13
     call send_all
     test rax, rax
-    js .read_done               ; rax < 0: handled as a socket error below
+    js .upstream_err
 
-    mov rdi, r12
-    lea rsi, [reply]
-    mov edx, REPLY_CAP
-    call http_read_reply        ; blocks while the model loads and writes
-.read_done:
-    mov r13, rax
-    mov rdi, r12
-    call tcp_close
-    cmp r13, -4                 ; reply larger than the buffer (-4 is never -EINTR: recv retries it)
-    je .reply_big
-    cmp r13, -EAGAIN            ; an expired send or recv
-    je .timed_out
-    test r13, r13
-    js .no_upstream
+    mov qword [lstate], 0
+    mov qword [lstate + 8], 0
+    mov qword [usage_len], 0
+    mov qword [sent], 0
+    call next_line              ; blocks while the model loads
+    test rax, rax
+    js .upstream_err
+    mov rdi, [line]
+    mov rsi, rax
+    call http_check_status
+    cmp rax, -3
+    je .bad_status
+    test rax, rax
+    js .bad_reply
+.header:
+    call next_line
+    test rax, rax
+    js .upstream_err
+    jnz .header
 
-    lea rdi, [reply]
+.event:
+    call next_line
+    test rax, rax
+    js .upstream_err
+    mov r13, rax                ; line length
+    mov rdi, [line]
+    mov rsi, r13
+    lea rdx, [usage_text]
+    mov ecx, USAGE_CAP
+    call http_format_usage
+    test rax, rax
+    jz .text
+    mov [usage_len], rax
+.text:
+    mov rdi, [line]
     mov rsi, r13
     lea rdx, [content]
     mov ecx, FRAME_MAX
-    call http_extract_content
-    cmp rax, -3
-    je .bad_status
+    sub rcx, [sent]             ; all pieces together fit in one frame
+    call http_sse_line
+    cmp rax, -5                 ; [DONE]
+    je .finished
     cmp rax, -2
     je .reply_big
     test rax, rax
     js .bad_reply
-    mov r12, rax                ; reply length
-
-    lea rdi, [reply]            ; append the token usage if it fits in the frame
-    mov rsi, r13
-    lea rdx, [content]
-    add rdx, r12
-    mov ecx, FRAME_MAX
-    sub rcx, r12
-    call http_format_usage
-    add r12, rax
-
-    mov r8, r12
+    jz .event                   ; never an empty piece
+    mov r13, rax
+    mov r8, rax
     mov rdi, rbx
     mov esi, TYPE_RESPONSE
-    xor edx, edx
+    mov edx, FLAG_MORE
     lea rcx, [content]
-    call frame_write            ; a client that left just makes this fail
+    call frame_write
+    test rax, rax
+    jnz .done                   ; the client left; exiting closes the upstream too
+    add [sent], r13
+    jmp .event
+
+.finished:
+    mov r8, [usage_len]
+    mov rax, [sent]
+    add rax, r8
+    cmp rax, FRAME_MAX
+    jbe .last
+    xor r8d, r8d                ; no room for the usage line
+.last:
+    mov rdi, rbx
+    mov esi, TYPE_RESPONSE
+    mov edx, FLAG_FIN
+    lea rcx, [usage_text]
+    call frame_write
     test rax, rax
     jnz .done
     mov byte [result], RESULT_OK
     jmp .done
+
+.upstream_err:
+    cmp rax, -4                 ; a line larger than the buffer (-4 is never -EINTR: recv retries it)
+    je .reply_big
+    cmp rax, -7                 ; the stream ended before [DONE]
+    je .bad_reply
+    cmp rax, -EAGAIN            ; an expired send or recv
+    je .timed_out
+    jmp .no_upstream
 
 .bad_header:
     lea rcx, [err_header]

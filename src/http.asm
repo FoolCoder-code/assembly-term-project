@@ -1,15 +1,13 @@
-; HTTP/1.0 client for llama-swap: build a chat request, read the reply, extract content.
-; Errors: -1 malformed, -2 buffer too small, -3 status not 200, -4 reply larger than buffer; socket errors are -errno.
+; HTTP/1.0 client for llama-swap: build a chat request, read the streamed reply line by line.
+; Errors: -1 malformed, -2 buffer too small, -3 status not 200, -4 line larger than buffer; socket errors are -errno.
 ; http_build_request(dst, cap, host, host_len, body, body_len)      -> bytes written
 ; http_build_history_body(dst, cap, model, model_len, history, len)  -> bytes written (ADR 0005 payload)
 ;   -1 if the history is malformed, -2 if dst is too small. Worst case under 7 bytes per history byte.
-; http_read_reply(fd, buf, cap)                                      -> bytes read until EOF
 ; http_read_line(fd, buf, cap, size_t state[2], char **line)          -> length of the next line
 ;   state starts zeroed and buf keeps unread bytes. -4 line over cap, -7 end of stream.
 ; http_check_status(line, len)                                       -> 0 for "HTTP/1.x 200"
 ; http_sse_line(line, len, dst, cap)                                 -> bytes of the content delta, 0 if none
 ;   -5 for "data: [DONE]" (ADR 0010).
-; http_extract_content(src, len, dst, cap)                           -> bytes of unescaped "content"
 ; http_format_usage(src, len, dst, cap)                              -> bytes of the usage line, 0 if none or no room
 default rel
 
@@ -20,8 +18,6 @@ extern history_next
 
 global http_build_request:function
 global http_build_history_body:function
-global http_read_reply:function
-global http_extract_content:function
 global http_format_usage:function
 global http_read_line:function
 global http_check_status:function
@@ -36,7 +32,7 @@ req_tail:       db 13, 10, "Connection: close", 13, 10, 13, 10
 req_tail_len    equ $ - req_tail
 chat_pre1:      db '{"model":"'
 chat_pre1_len   equ $ - chat_pre1
-hist_mid:       db '","stream":false,"messages":['
+hist_mid:       db '","stream":true,"stream_options":{"include_usage":true},"messages":['
 hist_mid_len    equ $ - hist_mid
 msg_user:       db '{"role":"user","content":"'
 msg_user_len    equ $ - msg_user
@@ -257,50 +253,6 @@ escape_into:
 .ei_err:
     ret
 
-; http_read_reply: rdi=fd rsi=buf rdx=cap
-http_read_reply:
-    push rbx
-    push r12
-    push r13
-    push r14
-
-    mov rbx, rdi
-    mov r12, rsi
-    mov r13, rdx
-    xor r14, r14                 ; bytes so far
-.loop:
-    mov rdx, r13
-    sub rdx, r14                 ; space left
-    jz .full                     ; a 0-length recv would look like EOF, so stop first
-    mov rdi, rbx
-    lea rsi, [r12 + r14]
-    call recv_some wrt ..plt
-    test rax, rax
-    js .out
-    jz .done
-    add r14, rax
-    jmp .loop
-.full:
-    sub rsp, 8                   ; buf is full: probe one byte to tell EOF from overflow
-    mov rdi, rbx
-    mov rsi, rsp
-    mov edx, 1
-    call recv_some wrt ..plt
-    add rsp, 8
-    test rax, rax
-    js .out
-    jz .done
-    mov rax, -4
-    jmp .out
-.done:
-    mov rax, r14
-.out:
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
 ; http_read_line: rdi=fd rsi=buf rdx=cap rcx=state {start, end} r8=line
 http_read_line:
     push rbx
@@ -488,108 +440,6 @@ http_sse_line:
     jmp .out
 .none:
     xor eax, eax
-    jmp .out
-.malformed:
-    mov rax, -1
-.out:
-    pop rbp
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
-; http_extract_content: rdi=src rsi=len rdx=dst rcx=cap
-http_extract_content:
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    push rbp
-
-    mov rbx, rdi
-    mov r12, rsi
-    mov r13, rdx
-    mov r14, rcx
-
-    cmp r12, 12                  ; "HTTP/1.0 200" needs 12 bytes
-    jb .malformed
-    cmp dword [rbx], 0x50545448  ; "HTTP"
-    jne .malformed
-    cmp byte [rbx + 4], '/'
-    jne .malformed
-    cmp byte [rbx + 5], '1'
-    jne .malformed
-    cmp byte [rbx + 6], '.'
-    jne .malformed
-    cmp dword [rbx + 8], 0x30303220 ; " 200"
-    jne .bad_status
-
-    xor r15, r15                 ; find "\r\n\r\n"
-.find_hdr:
-    lea rax, [r15 + 4]
-    cmp rax, r12
-    ja .malformed
-    cmp dword [rbx + r15], 0x0A0D0A0D
-    je .got_hdr
-    inc r15
-    jmp .find_hdr
-.got_hdr:
-    lea r15, [r15 + 4]
-    mov rbp, r15
-
-.find_key:                       ; find `"content":` in the body
-    lea rax, [rbp + content_key_len]
-    cmp rax, r12
-    ja .malformed
-    lea rsi, [rbx + rbp]
-    lea rdi, [rel content_key]
-    mov ecx, content_key_len
-    call mem_eq
-    test eax, eax
-    jnz .got_key
-    inc rbp
-    jmp .find_key
-.got_key:
-    add rbp, content_key_len
-.skip_ws:
-    cmp rbp, r12
-    jae .malformed
-    cmp byte [rbx + rbp], ' '
-    jne .after_ws
-    inc rbp
-    jmp .skip_ws
-.after_ws:
-    cmp byte [rbx + rbp], '"'
-    jne .malformed
-    inc rbp
-    mov r15, rbp                 ; string starts here
-
-.scan:                           ; find the closing quote, skipping escapes
-    cmp rbp, r12
-    jae .malformed
-    cmp byte [rbx + rbp], '\'
-    je .skip_esc
-    cmp byte [rbx + rbp], '"'
-    je .string_end
-    inc rbp
-    jmp .scan
-.skip_esc:
-    add rbp, 2
-    jmp .scan
-.string_end:
-    lea rdi, [rbx + r15]         ; json_unescape(src, len, dst, cap)
-    mov rsi, rbp
-    sub rsi, r15
-    mov rdx, r13
-    mov rcx, r14
-    call json_unescape wrt ..plt
-    jmp .out
-
-.bad_status:
-    mov rax, -3
     jmp .out
 .malformed:
     mov rax, -1
