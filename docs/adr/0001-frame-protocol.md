@@ -67,11 +67,11 @@ A receiver that rejects a frame sends an ERR frame and closes the connection.
 
 ### Exchange
 
-The client opens a connection, sends one REQUEST, and reads one RESPONSE or one ERR. The relay then closes the connection. The relay handles one connection at a time.
+The client opens a connection, sends one REQUEST, and reads one RESPONSE or one ERR. The relay then closes the connection. The relay serves several connections at once ([ADR 0007](0007-relay-process-model.md)).
 
 ## Consequences
 
 - A fixed 8-byte header keeps parsing to a few loads and compares.
 - The size limit bounds every buffer in the relay and the client.
-- The relay accepts no concurrent clients, which needs a new decision. Multi-turn state lives in the client ([ADR 0005](0005-conversation-history.md)).
+- Multi-turn state lives in the client ([ADR 0005](0005-conversation-history.md)).
 - Fragmentation with MORE exists in the format, but the chat client and relay do not need it for one request and one reply.
