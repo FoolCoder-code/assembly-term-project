@@ -7,7 +7,8 @@ default rel
 extern parse_addr
 extern tcp_listen
 extern tcp_accept
-extern tcp_connect
+extern tcp_connect_timeout
+extern tcp_set_timeouts
 extern tcp_close
 extern send_all
 extern recv_some
@@ -26,6 +27,16 @@ BODY_CAP    equ 6 * (FRAME_MAX + MODEL_MAX) + 4096   ; worst case: every byte be
 REQ_CAP     equ BODY_CAP + 4096                      ; plus the HTTP headers
 REPLY_CAP   equ 1 << 20
 
+; Seconds, ADR 0004. relay-fast (tests) assembles with -D overrides.
+%ifndef CLIENT_RECV_S
+%define CLIENT_RECV_S    10
+%define CLIENT_SEND_S    10
+%define UPSTREAM_CONN_S  5
+%define UPSTREAM_SEND_S  10
+%define UPSTREAM_RECV_S  300     ; cold model load plus generation
+%endif
+EAGAIN      equ 11
+
 TYPE_REQUEST  equ 1
 TYPE_RESPONSE equ 2
 TYPE_ERR      equ 3
@@ -36,6 +47,7 @@ ERR_TOO_LARGE equ 2
 ERR_CONNECT   equ 3
 ERR_UPSTREAM  equ 4        ; also a 200 reply that cannot be parsed
 ERR_REPLY_BIG equ 5
+ERR_TIMEOUT   equ 6
 
 ; %1 = label, %2 = code, %3 = message. An ERR payload is a big-endian code, then the text.
 %macro ERR_MSG 3
@@ -50,6 +62,7 @@ ERR_MSG err_connect,  ERR_CONNECT,   "upstream connection failed"
 ERR_MSG err_status,   ERR_UPSTREAM,  "upstream status not 200"
 ERR_MSG err_bad,      ERR_UPSTREAM,  "bad upstream reply"
 ERR_MSG err_big,      ERR_REPLY_BIG, "upstream response too large"
+ERR_MSG err_timeout,  ERR_TIMEOUT,   "upstream timed out"
 msg_usage:  db "usage: relay BIND_IP:PORT UPSTREAM_IP:PORT MODEL", 10
 msg_usage_len equ $ - msg_usage
 msg_listen: db "relay: cannot listen or accept", 10
@@ -157,6 +170,11 @@ serve:
     push r13                    ; scratch length or result
     mov rbx, rdi
 
+    mov esi, CLIENT_RECV_S
+    mov edx, CLIENT_SEND_S
+    call tcp_set_timeouts
+
+    mov rdi, rbx
     lea rsi, [request]
     lea rdx, [rtype]
     lea rcx, [rflags]
@@ -196,10 +214,16 @@ serve:
 
     mov edi, [up_ip]
     movzx esi, word [up_port]
-    call tcp_connect
+    mov edx, UPSTREAM_CONN_S
+    call tcp_connect_timeout
     test rax, rax
     js .no_upstream
     mov r12, rax                ; upstream fd
+
+    mov rdi, rax
+    mov esi, UPSTREAM_RECV_S
+    mov edx, UPSTREAM_SEND_S
+    call tcp_set_timeouts
 
     mov rdi, r12
     lea rsi, [http_req]
@@ -218,6 +242,8 @@ serve:
     call tcp_close
     cmp r13, -4                 ; reply larger than the buffer (-4 is never -EINTR: recv retries it)
     je .reply_big
+    cmp r13, -EAGAIN            ; an expired send or recv
+    je .timed_out
     test r13, r13
     js .no_upstream
 
@@ -253,6 +279,10 @@ serve:
     lea rcx, [err_connect]
     mov r8d, err_connect_len
     jmp .send_err
+.timed_out:
+    lea rcx, [err_timeout]
+    mov r8d, err_timeout_len
+    jmp .send_err
 .bad_status:
     lea rcx, [err_status]
     mov r8d, err_status_len
@@ -273,7 +303,7 @@ serve:
 
 ; The client may still be sending. Closing with unread data sends RST, which can
 ; destroy the ERR frame, so half-close and drain first.
-; shortcut: a client that never closes holds the relay; E2 timeouts bound this.
+; shortcut: a client that trickles bytes holds the relay until the total deadline (#24) exists.
 .reject:
     mov rdi, rbx
     mov esi, TYPE_ERR

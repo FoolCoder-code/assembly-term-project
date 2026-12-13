@@ -4,7 +4,7 @@ BUILD := build
 
 .PHONY: all test clean
 
-all: $(BUILD)/echo $(BUILD)/libtcp.so $(BUILD)/libframe.so $(BUILD)/libjson.so $(BUILD)/libhttp.so $(BUILD)/libflags.so $(BUILD)/flags $(BUILD)/libaddr.so $(BUILD)/relay
+all: $(BUILD)/echo $(BUILD)/libtcp.so $(BUILD)/libframe.so $(BUILD)/libjson.so $(BUILD)/libhttp.so $(BUILD)/libflags.so $(BUILD)/flags $(BUILD)/libaddr.so $(BUILD)/relay $(BUILD)/relay-fast
 
 $(BUILD):
 	mkdir -p $@
@@ -51,4 +51,13 @@ $(BUILD)/libaddr.so: $(BUILD)/addr.o
 	$(LD) -shared -o $@ $^
 
 $(BUILD)/relay: $(BUILD)/relay.o $(BUILD)/addr.o $(BUILD)/frame.o $(BUILD)/http.o $(BUILD)/json.o $(BUILD)/tcp.o
+	$(LD) -o $@ $^
+
+# relay-fast: the same relay with 1-second timeouts, so the tests do not wait minutes.
+FAST := -DCLIENT_RECV_S=1 -DCLIENT_SEND_S=1 -DUPSTREAM_CONN_S=1 -DUPSTREAM_SEND_S=1 -DUPSTREAM_RECV_S=1
+
+$(BUILD)/relay-fast.o: src/relay.asm | $(BUILD)
+	$(NASM) $(FAST) $< -o $@
+
+$(BUILD)/relay-fast: $(BUILD)/relay-fast.o $(BUILD)/addr.o $(BUILD)/frame.o $(BUILD)/http.o $(BUILD)/json.o $(BUILD)/tcp.o
 	$(LD) -o $@ $^
