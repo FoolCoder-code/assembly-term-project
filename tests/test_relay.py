@@ -365,3 +365,25 @@ def test_replays_captured_llama_reply(relay):
     want = json.loads(raw.partition(b"\r\n\r\n")[2])["choices"][0]["message"]["content"]
     port, _, _ = relay(raw)
     assert exchange(port, frame(REQUEST, b"hi")) == (RESPONSE, want.encode())
+
+
+# --- the chat client against the real relay ---
+
+def run_client(port, line):
+    return subprocess.run([str(BUILD / "client"), f"127.0.0.1:{port}"],
+                          input=line, capture_output=True, timeout=10)
+
+
+def test_client_line_in_reply_out(relay):
+    port, llama, _ = relay(http_reply("你好！"))
+    r = run_client(port, "嗨\n".encode())
+    assert (r.returncode, r.stdout, r.stderr) == (0, "你好！\n".encode(), b"")
+    body = llama.requests[-1].partition(b"\r\n\r\n")[2]
+    assert json.loads(body)["messages"] == [{"role": "user", "content": "嗨"}]
+
+
+def test_client_prints_the_relay_error(relay):
+    port, _, _ = relay(upstream_port=free_port())
+    r = run_client(port, b"hi\n")
+    assert (r.returncode, r.stdout) == (3, b"")
+    assert r.stderr == b"relay error 3: upstream connection failed\n"
