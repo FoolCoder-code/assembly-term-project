@@ -4,7 +4,7 @@ BUILD := build
 
 .PHONY: all test clean
 
-all: $(BUILD)/echo $(BUILD)/libtcp.so $(BUILD)/libframe.so $(BUILD)/libjson.so $(BUILD)/libhttp.so $(BUILD)/libflags.so $(BUILD)/flags $(BUILD)/libaddr.so $(BUILD)/relay $(BUILD)/relay-fast $(BUILD)/libclient.so $(BUILD)/client $(BUILD)/libhistory.so $(BUILD)/libterm.so
+all: $(BUILD)/echo $(BUILD)/libtcp.so $(BUILD)/libframe.so $(BUILD)/libjson.so $(BUILD)/libhttp.so $(BUILD)/libflags.so $(BUILD)/flags $(BUILD)/libaddr.so $(BUILD)/relay $(BUILD)/relay-fast $(BUILD)/libclient.so $(BUILD)/client $(BUILD)/libhistory.so $(BUILD)/libterm.so $(BUILD)/libmarkdown.so
 
 $(BUILD):
 	mkdir -p $@
@@ -34,11 +34,11 @@ $(BUILD)/flags: $(BUILD)/flags.o $(BUILD)/frame.o $(BUILD)/tcp.o
 
 # libclient.so: 讓 Python 用 ctypes 測 client.asm 的 parse_addr。
 # 一起連 frame.o、tcp.o，_start 用到的 extern 才找得到。
-$(BUILD)/libclient.so: $(BUILD)/client.o $(BUILD)/lineedit.o $(BUILD)/term.o $(BUILD)/history.o $(BUILD)/frame.o $(BUILD)/tcp.o
+$(BUILD)/libclient.so: $(BUILD)/client.o $(BUILD)/lineedit.o $(BUILD)/term.o $(BUILD)/markdown.o $(BUILD)/history.o $(BUILD)/frame.o $(BUILD)/tcp.o
 	$(LD) -shared -o $@ $^
 
 # 聊天 client：讀一行，送 REQUEST frame 給 relay，印出回覆。用法：build/client IP:PORT
-$(BUILD)/client: $(BUILD)/client.o $(BUILD)/lineedit.o $(BUILD)/term.o $(BUILD)/history.o $(BUILD)/frame.o $(BUILD)/tcp.o
+$(BUILD)/client: $(BUILD)/client.o $(BUILD)/lineedit.o $(BUILD)/term.o $(BUILD)/markdown.o $(BUILD)/history.o $(BUILD)/frame.o $(BUILD)/tcp.o
 	$(LD) -o $@ $^
 
 test: all
@@ -77,4 +77,8 @@ $(BUILD)/libhistory.so: $(BUILD)/history.o
 
 # libterm.so: the terminal helpers for the Python tests.
 $(BUILD)/libterm.so: $(BUILD)/term.o
+	$(LD) -shared -o $@ $^
+
+# libmarkdown.so: the reply renderer for the Python tests.
+$(BUILD)/libmarkdown.so: $(BUILD)/markdown.o
 	$(LD) -shared -o $@ $^

@@ -71,7 +71,7 @@ Replace `127.0.0.1` with the relay's IPv4 address, for example its Tailscale add
 | `IP:PORT` | The relay |
 | `MAX_TOKENS` | Optional, 1 to 1000000. Trim the history to about this many tokens. There is no tokenizer: 3 bytes of history count as one token. |
 
-Type a line and press Enter. The reply prints while the model writes it. The client sends the conversation so far with each line ([ADR 0005](docs/adr/0005-conversation-history.md)). When the history no longer fits in one frame, it drops the oldest turns and says so.
+Type a line and press Enter. The reply prints while the model writes it, with basic Markdown formatting on a color terminal. The client sends the conversation so far with each line ([ADR 0005](docs/adr/0005-conversation-history.md)). When the history no longer fits in one frame, it drops the oldest turns and says so.
 
 | Command | Effect |
 |---|---|

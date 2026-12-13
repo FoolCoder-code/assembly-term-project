@@ -69,6 +69,7 @@ Every length field that arrives over the network is checked before it is used. T
 | history | client, relay | Append and walk the turns of a conversation |
 | term | client | Detect a terminal, clean the text printed on it, show the spinner |
 | lineedit | client | Edit a line in raw mode and recall earlier ones |
+| markdown | client | Render the Markdown of a reply as it arrives |
 | json | relay | Escape text, unescape JSON strings to UTF-8 |
 | http | relay | Build the request, read the stream line by line, extract each `content` |
 | relay | relay | Accept a connection, run one exchange |

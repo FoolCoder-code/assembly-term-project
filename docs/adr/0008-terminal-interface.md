@@ -49,7 +49,11 @@ Left, Right, Home, End, Backspace and Delete edit the line, also with 2-column c
 
 ### Markdown
 
-The client renders one line at a time: headings and `**bold**` as bold, `` `code` `` and fenced code blocks in color, and `-` or `*` list markers as `•`. A marker without its partner prints as typed.
+The client renders as the reply arrives: headings and `**bold**` as bold, `` `code` `` and fenced code blocks in color, and `-` or `*` list markers as `•`. A marker without its partner prints as typed.
+
+- Text prints as soon as it arrives. The start of a line waits until it is clear whether it is a heading, a list item or a fence, and an open `**` or `` ` `` waits for its partner until the line or the reply ends.
+- A heading loses its `#` marks. Fence lines stay, in the code color. Code is not parsed for other markers.
+- Rendering happens only where color is on. A pipe, `NO_COLOR` and the stored history keep the text as the model wrote it.
 
 ### Relay log
 

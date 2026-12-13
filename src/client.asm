@@ -14,6 +14,8 @@ extern history_drop_first   ; history.asm
 extern term_is_tty          ; term.asm
 extern term_sanitize        ; term.asm
 extern term_wait            ; term.asm
+extern md_feed              ; markdown.asm
+extern md_end               ; markdown.asm
 extern line_edit            ; lineedit.asm
 
 global _start               ; 程式進入點，ld 會找這個名字
@@ -364,6 +366,26 @@ print_part:
     syscall
     ret
 
+;print_reply：回覆的內文。上色的終端機轉 Markdown，其他照 print_part
+print_reply:
+    cmp byte [out_color] , 0
+    je print_part
+    lea rdx , [clean]
+    call term_sanitize wrt ..plt
+    mov rdx , rax
+    lea rsi , [clean]
+    mov edi , STDOUT
+    jmp md_feed wrt ..plt
+
+;end_markdown：印出 markdown 扣住的字、關掉顏色
+end_markdown:
+    cmp byte [out_color] , 0
+    je .done
+    mov edi , STDOUT
+    jmp md_end wrt ..plt
+.done:
+    ret
+
 ;keep：把 buf 的前 rdi 個 byte 接到 answer 後面（呼叫者先確認放得下）
 keep:
     mov rcx , rdi
@@ -413,6 +435,7 @@ whole_chars:
 
 ;end_line：這一輪印過內文就換行
 end_line:
+    call end_markdown
     cmp qword [alen] , 0
     je .done
     PRINT STDOUT, nl, 1
@@ -672,7 +695,7 @@ _start:
     sub rsi , [shown]
     lea rdi , [answer]
     add rdi , [shown]
-    call print_part
+    call print_reply
     mov [shown] , r12
     jmp .receive
 .too_big:
@@ -717,7 +740,8 @@ _start:
     sub rsi , [shown]
     lea rdi , [answer]
     add rdi , [shown]
-    call print_part
+    call print_reply
+    call end_markdown           ; 回覆到此為止，扣住的字照原樣印
     mov r12 , [stored]
     cmp r12 , r15
     je .reply_end               ; 沒有 usage 行
