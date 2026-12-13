@@ -1,6 +1,9 @@
 import ctypes
 import json
+import os
 import pathlib
+import resource
+import signal
 import socket
 import struct
 import subprocess
@@ -63,9 +66,10 @@ def free_port():
 
 
 class FakeLlama:
-    """Accepts connections and answers each with a fixed raw HTTP reply."""
+    """Accepts connections and answers each with a fixed raw HTTP reply, in parallel."""
 
-    def __init__(self, reply, gate=None):
+    def __init__(self, reply, gate=None, delay=0):
+        self.delay = delay
         self.reply = reply
         self.gate = gate  # a Semaphore that holds back each reply
         self.requests = []
@@ -81,25 +85,29 @@ class FakeLlama:
                 c, _ = self.sock.accept()
             except OSError:
                 return
-            with c:
-                data = b""
-                while True:
-                    head, sep, body = data.partition(b"\r\n\r\n")
-                    if sep:
-                        length = int(head.split(b"Content-Length: ")[1].split(b"\r\n")[0])
-                        if len(body) >= length:
-                            break
-                    chunk = c.recv(65536)
-                    if not chunk:
+            threading.Thread(target=self.answer, args=(c,), daemon=True).start()
+
+    def answer(self, c):
+        with c:
+            data = b""
+            while True:
+                head, sep, body = data.partition(b"\r\n\r\n")
+                if sep:
+                    length = int(head.split(b"Content-Length: ")[1].split(b"\r\n")[0])
+                    if len(body) >= length:
                         break
-                    data += chunk
-                self.requests.append(data)
-                if self.gate:
-                    self.gate.acquire()
-                try:
-                    c.sendall(self.reply)
-                except OSError:
-                    pass
+                chunk = c.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            self.requests.append(data)
+            if self.gate:
+                self.gate.acquire()
+            time.sleep(self.delay)
+            try:
+                c.sendall(self.reply)
+            except OSError:
+                pass
 
 
 def http_reply(content, status=b"200 OK"):
@@ -112,13 +120,15 @@ def http_reply(content, status=b"200 OK"):
 def relay():
     procs, fakes = [], []
 
-    def start(reply=None, upstream_port=None, model="test-model", gate=None, binary="relay"):
+    def start(reply=None, upstream_port=None, model="test-model", gate=None, binary="relay",
+              delay=0, preexec_fn=None):
         if reply is not None:
-            fakes.append(FakeLlama(reply, gate))
+            fakes.append(FakeLlama(reply, gate, delay))
             upstream_port = fakes[-1].port
         port = free_port()
         p = subprocess.Popen([str(BUILD / binary), f"127.0.0.1:{port}",
-                              f"127.0.0.1:{upstream_port}", model])
+                              f"127.0.0.1:{upstream_port}", model],
+                             start_new_session=True, preexec_fn=preexec_fn)
         procs.append(p)
         deadline = time.time() + 5
         while True:
@@ -132,7 +142,10 @@ def relay():
 
     yield start
     for p in procs:
-        p.kill()
+        try:
+            os.killpg(p.pid, signal.SIGKILL)  # the relay and its children
+        except ProcessLookupError:
+            pass
         p.wait()
     for f in fakes:
         f.sock.close()
@@ -477,3 +490,50 @@ def test_client_full_history_drops_the_oldest_turn(relay):
     assert r.stderr == b"history full: dropped the oldest turns\n"
     assert sent_messages(llama.requests[2]) == \
         [("user", lines[1]), ("assistant", reply), ("user", lines[2])]
+
+
+# --- one child per connection (ADR 0007) ---
+
+def wait_for_requests(llama, n):
+    deadline = time.time() + 5
+    while len(llama.requests) < n:
+        assert time.time() < deadline
+        time.sleep(0.01)
+
+
+def test_a_slow_reply_does_not_block_the_next_client(relay):
+    gate = threading.Semaphore(0)
+    port, llama, _ = relay(http_reply("ok"), gate=gate)
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as first:
+        first.sendall(ask(b"first"))
+        wait_for_requests(llama, 1)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as second:
+            second.sendall(ask(b"second"))
+            wait_for_requests(llama, 2)  # it reaches the model while the first one waits
+            gate.release(2)
+            assert read_all(second).endswith(b"ok")
+        assert read_all(first).endswith(b"ok")
+
+
+def test_a_child_does_not_hold_the_listening_socket(relay):
+    gate = threading.Semaphore(0)
+    port, llama, p = relay(http_reply("ok"), gate=gate)
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+        c.sendall(ask())
+        wait_for_requests(llama, 1)
+        p.kill()  # only the parent; its child is still waiting for the model
+        p.wait()
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", port), timeout=5)
+        gate.release()
+        assert read_all(c).endswith(b"ok")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores RLIMIT_NPROC")
+def test_a_failed_fork_closes_the_connection_and_the_relay_stays(relay):
+    no_fork = lambda: resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
+    port, llama, p = relay(http_reply("ok"), preexec_fn=no_fork)
+    for _ in range(2):
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+            assert c.recv(100) == b""
+    assert p.poll() is None and llama.requests == []
